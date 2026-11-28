@@ -3,6 +3,10 @@
  * (rag_chunks.symbol_tokens) and query time (FTS5 sanitizer + ConfidenceGate).
  */
 
+export function canonicalizeIdentifier(identifier: string): string {
+  return identifier.toLowerCase().replace(/[_-]+/g, '');
+}
+
 const QUESTION_STOPWORDS = new Set([
   'what', 'which', 'where', 'when', 'who', 'why', 'how',
   'does', 'do', 'did', 'is', 'are', 'was', 'were', 'be', 'been', 'being',

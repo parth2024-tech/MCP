@@ -9,9 +9,12 @@ import type {
   ParentRecord,
   TrustTier,
   VectorSearchHit,
+  WebFetcherProvider,
 } from '../../types/rag-providers';
 import { RagStore } from './rag-store';
+import { DEFAULT_MAX_BYTES, DEFAULT_TOTAL_TIMEOUT_MS } from './ssrf-guard';
 import { extractQueryIdentifiers, tokenizeProseForFts } from './symbols';
+import { Tier3CacheIngestor } from './tier3-cache';
 
 export class NoopReranker implements RerankerProvider {
   readonly id = 'noop-rrf';
@@ -126,7 +129,8 @@ export function evaluateConfidenceGate(
   denseHits: readonly VectorSearchHit[],
   bm25Hits: readonly Bm25SearchHit[],
   topParents: readonly RetrievedParentItem[],
-  cfg: Required<HybridRetrieverConfig>
+  cfg: Required<HybridRetrieverConfig>,
+  postFallback = false
 ): ConfidenceGateResult {
   const maxCosine = denseHits.length > 0 ? denseHits[0].score : 0;
   const maxBm25 = bm25Hits.length > 0 ? bm25Hits[0].bm25Score : 0;
@@ -252,11 +256,39 @@ export function evaluateConfidenceGate(
     };
   }
 
-  // 3. External / freshness misses -> FALLBACK_REQUIRED
+  // 3. Fresh Tier 3 cache hit satisfies freshness queries when non-expired evidence covers the query
+  const hasTier3Evidence = topParents.some((p) => p.parent.tier === 3);
+  if (
+    requiresFreshness &&
+    hasTier3Evidence &&
+    missingVersions.length === 0 &&
+    (maxCosine >= cfg.minLocalCosine || maxBm25 >= 2.0 || proseCoverage >= 0.45)
+  ) {
+    return {
+      decision: 'HIT',
+      reason: 'OK',
+      topConfidence: maxCosine,
+      entityCoverage,
+      missingInternalEntities: [],
+      requiresFreshness: false,
+    };
+  }
+
+  // 4. External / freshness misses -> FALLBACK_REQUIRED (or ABSTAIN if already post-fallback)
   if (
     requiresFreshness &&
     (maxCosine < cfg.externalFreshCosineFloor || missingVersions.length > 0 || maxBm25 < 4.0)
   ) {
+    if (postFallback) {
+      return {
+        decision: 'ABSTAIN',
+        reason: 'NO_EVIDENCE',
+        topConfidence: maxCosine,
+        entityCoverage,
+        missingInternalEntities: [],
+        requiresFreshness: true,
+      };
+    }
     return {
       decision: 'FALLBACK_REQUIRED',
       reason: 'EXTERNAL_STALE_OR_MISS',
@@ -267,11 +299,12 @@ export function evaluateConfidenceGate(
     };
   }
 
-  // 4. Low-confidence floor when no channel has solid evidence
+  // 5. Low-confidence floor when no channel has solid evidence
   if (maxCosine < cfg.minLocalCosine && maxBm25 < 2.0 && proseCoverage < 0.35) {
+    const wantsFallback = hasExternalMarker && !postFallback;
     return {
-      decision: hasExternalMarker ? 'FALLBACK_REQUIRED' : 'ABSTAIN',
-      reason: hasExternalMarker ? 'EXTERNAL_STALE_OR_MISS' : 'NO_EVIDENCE',
+      decision: wantsFallback ? 'FALLBACK_REQUIRED' : 'ABSTAIN',
+      reason: wantsFallback ? 'EXTERNAL_STALE_OR_MISS' : 'NO_EVIDENCE',
       topConfidence: maxCosine,
       entityCoverage,
       missingInternalEntities: [...missingFilePaths, ...missingIdentifiers],
@@ -289,27 +322,44 @@ export function evaluateConfidenceGate(
   };
 }
 
+export interface FallbackRetrieveResult extends HybridRetrieveResult {
+  readonly fallbackTriggered: boolean;
+  readonly fetchedUrls: readonly string[];
+  readonly ingestedCount: number;
+  readonly fallbackErrors: readonly string[];
+}
+
 export class HybridRetriever {
   private readonly store: RagStore;
   private readonly embedder: EmbeddingProvider;
   private readonly reranker: RerankerProvider;
   private readonly cfg: Required<HybridRetrieverConfig>;
+  private readonly webFetcher?: WebFetcherProvider;
+  private readonly tier3Ingestor: Tier3CacheIngestor;
 
   constructor(
     store: RagStore,
     embedder: EmbeddingProvider,
     reranker: RerankerProvider = new NoopReranker(),
-    config: HybridRetrieverConfig = {}
+    config: HybridRetrieverConfig = {},
+    webFetcher?: WebFetcherProvider
   ) {
     this.store = store;
     this.embedder = embedder;
     this.reranker = reranker;
     this.cfg = { ...DEFAULT_CONFIG, ...config };
+    this.webFetcher = webFetcher;
+    this.tier3Ingestor = new Tier3CacheIngestor(store, embedder);
   }
 
   async retrieve(
     query: string,
-    options: { readonly tiers?: readonly TrustTier[]; readonly nowMs?: number; readonly topK?: number } = {}
+    options: {
+      readonly tiers?: readonly TrustTier[];
+      readonly nowMs?: number;
+      readonly topK?: number;
+      readonly postFallback?: boolean;
+    } = {}
   ): Promise<HybridRetrieveResult> {
     const start = performance.now();
     const nowMs = options.nowMs ?? Date.now();
@@ -513,7 +563,7 @@ export class HybridRetriever {
     }
 
     // 7. Parent expansion
-    const parentRecords = this.store.getParentsByIds(selected.map((s) => s.parentId));
+    const parentRecords = this.store.getParentsByIds(selected.map((s) => s.parentId), nowMs);
     const parentById = new Map(parentRecords.map((p) => [p.parentId, p]));
 
     const results: RetrievedParentItem[] = [];
@@ -532,7 +582,15 @@ export class HybridRetriever {
     }
 
     // 8. Pre-fusion ConfidenceGate decision
-    const gate = evaluateConfidenceGate(query, this.store, denseHits, bm25Hits, results, this.cfg);
+    const gate = evaluateConfidenceGate(
+      query,
+      this.store,
+      denseHits,
+      bm25Hits,
+      results,
+      this.cfg,
+      options.postFallback ?? false
+    );
 
     return {
       gate,
@@ -540,6 +598,93 @@ export class HybridRetriever {
       candidatesEvaluated: candidates.length,
       graphInjectedCount,
       latencyMs: Number((performance.now() - start).toFixed(2)),
+    };
+  }
+
+  /**
+   * Confidence-gated hybrid retrieval with web fallback:
+   *  - HIT: returns immediately with zero external network calls
+   *  - ABSTAIN: fails closed immediately with zero external network calls
+   *  - FALLBACK_REQUIRED: searches, safely fetches & sanitizes pages, ingests into Tier 3, and re-retrieves once.
+   */
+  async retrieveWithFallback(
+    query: string,
+    options: {
+      readonly tiers?: readonly TrustTier[];
+      readonly nowMs?: number;
+      readonly topK?: number;
+      readonly maxSearchResults?: number;
+      readonly maxFetchPages?: number;
+      readonly maxBytes?: number;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    } = {}
+  ): Promise<FallbackRetrieveResult> {
+    const initial = await this.retrieve(query, {
+      tiers: options.tiers,
+      nowMs: options.nowMs,
+      topK: options.topK,
+    });
+
+    if (initial.gate.decision !== 'FALLBACK_REQUIRED' || !this.webFetcher) {
+      return {
+        ...initial,
+        fallbackTriggered: false,
+        fetchedUrls: [],
+        ingestedCount: 0,
+        fallbackErrors: [],
+      };
+    }
+
+    const nowMs = options.nowMs ?? Date.now();
+    const maxSearch = options.maxSearchResults ?? 5;
+    const maxFetch = options.maxFetchPages ?? 3;
+    const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
+
+    const fetchedUrls: string[] = [];
+    const fallbackErrors: string[] = [];
+    let ingestedCount = 0;
+
+    try {
+      const searchHits = await this.webFetcher.search(query, {
+        limit: maxSearch,
+        signal: options.signal,
+      });
+
+      for (const hit of searchHits.slice(0, maxFetch)) {
+        try {
+          const page = await this.webFetcher.fetchPage(hit.url, {
+            maxBytes,
+            timeoutMs,
+            signal: options.signal,
+          });
+          fetchedUrls.push(page.canonicalUrl);
+          const ing = await this.tier3Ingestor.ingestPage(page, nowMs);
+          if (ing.status === 'ingested') {
+            ingestedCount++;
+          }
+        } catch (err) {
+          fallbackErrors.push(`${hit.url}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } catch (err) {
+      fallbackErrors.push(err instanceof Error ? err.message : String(err));
+    }
+
+    const finalRes = await this.retrieve(query, {
+      tiers: options.tiers ?? [1, 2, 3],
+      nowMs,
+      topK: options.topK,
+      postFallback: true,
+    });
+
+    return {
+      ...finalRes,
+      fallbackTriggered: true,
+      fetchedUrls,
+      ingestedCount,
+      fallbackErrors,
     };
   }
 }

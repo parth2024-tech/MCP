@@ -8,10 +8,12 @@ import type {
   ModelPinInfo,
   ParentRecord,
   SourceKind,
+  SpendGuardPolicy,
   TrustTier,
   VectorSearchHit,
 } from '../../types/rag-providers';
-import { tokenizeProseForFts } from './symbols';
+import { canonicalizeIdentifier, tokenizeProseForFts } from './symbols';
+import { hammingDistanceHex64 } from './web-sanitizer';
 
 const { getAseHome } = require('../../utils/ase-home') as { getAseHome: () => string };
 const { logger } = require('../../utils/logger') as {
@@ -196,6 +198,19 @@ const MIGRATIONS: readonly Migration[] = [
 
       CREATE INDEX IF NOT EXISTS idx_edges_target ON rag_edges (target_id, edge_type);
       CREATE INDEX IF NOT EXISTS idx_edges_doc ON rag_edges (doc_id);
+    `,
+  },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE IF NOT EXISTS rag_web_budget (
+        utc_date     TEXT NOT NULL,
+        provider_id  TEXT NOT NULL,
+        calls_used   INTEGER NOT NULL DEFAULT 0 CHECK (calls_used >= 0),
+        usd_spent    REAL NOT NULL DEFAULT 0.0 CHECK (usd_spent >= 0.0),
+        updated_at   INTEGER NOT NULL,
+        PRIMARY KEY (utc_date, provider_id)
+      );
     `,
   },
 ];
@@ -879,7 +894,7 @@ export class RagStore {
     return results;
   }
 
-  getParentsByIds(parentIds: readonly number[]): ParentRecord[] {
+  getParentsByIds(parentIds: readonly number[], nowMs: number = Date.now()): ParentRecord[] {
     this.assertOpen();
     if (parentIds.length === 0) return [];
 
@@ -907,9 +922,10 @@ export class RagStore {
                 p.start_line, p.end_line, p.token_count, p.content
          FROM rag_parents p
          JOIN rag_documents d ON d.doc_id = p.doc_id
-         WHERE p.parent_id IN (${placeholders})`
+         WHERE p.parent_id IN (${placeholders})
+           AND (d.expires_at IS NULL OR d.expires_at > ?)`
       )
-      .all(...parentIds);
+      .all(...parentIds, nowMs);
 
     return rows.map((r) => ({
       parentId: r.parent_id,
@@ -1083,6 +1099,27 @@ export class RagStore {
     return suffix !== undefined;
   }
 
+  private buildIdentifierFtsQuery(identifier: string): string | null {
+    const clean = identifier.replace(/"/g, '').trim();
+    if (!clean) return null;
+
+    const compact = canonicalizeIdentifier(clean);
+    if (compact.length < 2) return null;
+
+    const parts = clean
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 1);
+
+    const phrase = parts.join(' ');
+    if (phrase && phrase !== compact) {
+      return `"${phrase}" OR "${compact}"`;
+    }
+    return `"${compact}"`;
+  }
+
   /**
    * Checks whether an exact identifier or phrase exists in indexed nodes or FTS5 chunks.
    */
@@ -1095,18 +1132,14 @@ export class RagStore {
       .get(identifier, `file:${identifier}`);
     if (symHit) return true;
 
-    const cleanedPhrase = identifier
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((t) => t.length >= 2)
-      .join(' ');
-    if (!cleanedPhrase) return false;
+    const ftsQuery = this.buildIdentifierFtsQuery(identifier);
+    if (!ftsQuery) return false;
 
     const ftsHit = this.db
       .prepare<[string], { rowid: number }>(
         'SELECT rowid FROM rag_chunks_fts WHERE rag_chunks_fts MATCH ? LIMIT 1'
       )
-      .get(`"${cleanedPhrase.replace(/"/g, '')}"`);
+      .get(ftsQuery);
     return ftsHit !== undefined;
   }
 
@@ -1209,20 +1242,150 @@ export class RagStore {
       }
     }
 
+    const ftsQuery = this.buildIdentifierFtsQuery(term);
+    if (!ftsQuery) return false;
+
     const docList = Array.from(expanded);
     const phDocs = docList.map(() => '?').join(', ');
-    const esc = term.toLowerCase().replace(/[%_]/g, '\\$&');
-    const rows = this.db
-      .prepare<(number | string)[], { indexed_text: string }>(
-        `SELECT indexed_text FROM rag_chunks
-         WHERE doc_id IN (${phDocs}) AND lower(indexed_text) LIKE ? ESCAPE '\\'`
+    const hit = this.db
+      .prepare<[string, ...number[]], { rowid: number }>(
+        `SELECT f.rowid
+         FROM rag_chunks_fts f
+         JOIN rag_chunks c ON c.chunk_id = f.rowid
+         WHERE rag_chunks_fts MATCH ? AND c.doc_id IN (${phDocs})
+         LIMIT 1`
       )
-      .all(...docList, `%${esc}%`);
+      .get(ftsQuery, ...docList);
+    return hit !== undefined;
+  }
 
-    if (rows.length === 0) return false;
-    const escapedRe = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const wordRe = new RegExp(`\\b${escapedRe}\\b`, 'i');
-    return rows.some((r) => wordRe.test(r.indexed_text));
+  getWebBudgetUsage(
+    providerId: string,
+    utcDate: string = new Date().toISOString().slice(0, 10)
+  ): { callsUsed: number; usdSpent: number } {
+    this.assertOpen();
+    const row = this.db
+      .prepare<[string, string], { calls_used: number; usd_spent: number }>(
+        'SELECT calls_used, usd_spent FROM rag_web_budget WHERE utc_date = ? AND provider_id = ?'
+      )
+      .get(utcDate, providerId);
+    return row ? { callsUsed: row.calls_used, usdSpent: row.usd_spent } : { callsUsed: 0, usdSpent: 0 };
+  }
+
+  tryConsumeWebBudget(
+    providerId: string,
+    policy: SpendGuardPolicy,
+    estimatedCostUsd: number,
+    utcDate: string = new Date().toISOString().slice(0, 10)
+  ): { allowed: boolean; callsUsed: number; usdSpent: number; reason?: string } {
+    this.assertOpen();
+    const tx = this.db.transaction(() => {
+      const existing = this.db
+        .prepare<[string, string], { calls_used: number; usd_spent: number }>(
+          'SELECT calls_used, usd_spent FROM rag_web_budget WHERE utc_date = ? AND provider_id = ?'
+        )
+        .get(utcDate, providerId);
+
+      const curCalls = existing ? existing.calls_used : 0;
+      const curUsd = existing ? existing.usd_spent : 0;
+
+      if (curCalls + 1 > policy.maxCallsPerDay) {
+        return {
+          allowed: false,
+          callsUsed: curCalls,
+          usdSpent: curUsd,
+          reason: `Daily call cap reached (${curCalls}/${policy.maxCallsPerDay}) for ${providerId}`,
+        };
+      }
+      if (curUsd + estimatedCostUsd > policy.maxDailyUsd + 1e-9) {
+        return {
+          allowed: false,
+          callsUsed: curCalls,
+          usdSpent: curUsd,
+          reason: `Daily USD cap reached ($${curUsd.toFixed(4)}/$${policy.maxDailyUsd.toFixed(4)}) for ${providerId}`,
+        };
+      }
+
+      const nextCalls = curCalls + 1;
+      const nextUsd = Number((curUsd + estimatedCostUsd).toFixed(6));
+      this.db
+        .prepare<[string, string, number, number, number]>(
+          `INSERT INTO rag_web_budget (utc_date, provider_id, calls_used, usd_spent, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(utc_date, provider_id) DO UPDATE SET
+             calls_used = excluded.calls_used,
+             usd_spent = excluded.usd_spent,
+             updated_at = excluded.updated_at`
+        )
+        .run(utcDate, providerId, nextCalls, nextUsd, Date.now());
+
+      return { allowed: true, callsUsed: nextCalls, usdSpent: nextUsd };
+    });
+
+    return tx();
+  }
+
+  hasNearDuplicateTier3(
+    simhash64: string,
+    maxDistance = 3,
+    nowMs: number = Date.now()
+  ): { duplicate: boolean; matchedUri?: string; distance?: number } {
+    this.assertOpen();
+    const rows = this.db
+      .prepare<[number], { canonical_uri: string; simhash64: string | null }>(
+        `SELECT canonical_uri, simhash64
+         FROM rag_documents
+         WHERE tier = 3 AND simhash64 IS NOT NULL AND (expires_at IS NULL OR expires_at > ?)`
+      )
+      .all(nowMs);
+
+    for (const r of rows) {
+      if (!r.simhash64) continue;
+      const dist = hammingDistanceHex64(simhash64, r.simhash64);
+      if (dist <= maxDistance) {
+        return { duplicate: true, matchedUri: r.canonical_uri, distance: dist };
+      }
+    }
+    return { duplicate: false };
+  }
+
+  /**
+   * Purges expired Tier 3 docs first, then enforces a hard LRU-by-expires_at cap.
+   */
+  enforceTier3Cap(maxDocs = 500, nowMs: number = Date.now()): { expiredPurged: number; evictedForCap: number } {
+    this.assertOpen();
+    const expiredPurged = this.purgeExpiredTier3(nowMs);
+
+    const activeCount =
+      this.db
+        .prepare<[], { c: number }>('SELECT COUNT(*) AS c FROM rag_documents WHERE tier = 3')
+        .get()?.c ?? 0;
+
+    if (activeCount <= maxDocs) {
+      return { expiredPurged, evictedForCap: 0 };
+    }
+
+    const overflow = activeCount - maxDocs;
+    const tx = this.db.transaction(() => {
+      const res = this.db
+        .prepare<[number]>(
+          `DELETE FROM rag_documents
+           WHERE doc_id IN (
+             SELECT doc_id FROM rag_documents
+             WHERE tier = 3
+             ORDER BY expires_at ASC, updated_at ASC, doc_id ASC
+             LIMIT ?
+           )`
+        )
+        .run(overflow);
+      return res.changes;
+    });
+
+    const evictedForCap = tx();
+    if (evictedForCap > 0) {
+      this.invalidateVectorCache();
+    }
+    return { expiredPurged, evictedForCap };
   }
 
   rebuildFts(): void {

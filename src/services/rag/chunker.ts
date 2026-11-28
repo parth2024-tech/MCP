@@ -1043,44 +1043,47 @@ export function chunkMarkdownFile(
 
   flushSection(lines.length);
 
-  // Extract structural REFERENCES / SUPERSEDES / REQUIRES_SKILL edges using unified file:<relpath> IDs.
-  const knownFiles = options.knownRepoFiles ?? new Set<string>();
-  const linkRe = /\[[^\]]+\]\(([^)#?\s]+)(?:#[^)]*)?\)/g;
-  const fromDir = path.posix.dirname(posixPath);
-  let match: RegExpExecArray | null;
+  // Extract structural REFERENCES / SUPERSEDES / REQUIRES_SKILL edges strictly for trusted Tier 1/2 docs.
+  // Untrusted Tier 3 web pages must never inject edges into local repo graph nodes.
+  if (options.tier < 3) {
+    const knownFiles = options.knownRepoFiles ?? new Set<string>();
+    const linkRe = /\[[^\]]+\]\(([^)#?\s]+)(?:#[^)]*)?\)/g;
+    const fromDir = path.posix.dirname(posixPath);
+    let match: RegExpExecArray | null;
 
-  while ((match = linkRe.exec(content)) !== null) {
-    const rawTarget = match[1];
-    if (/^(https?:|mailto:|data:)/i.test(rawTarget)) continue;
-    const normalizedTarget = path.posix.normalize(
-      rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(fromDir, rawTarget)
-    );
-    addEdge(fileNodeId, `file:${normalizedTarget}`, 'REFERENCES');
-  }
+    while ((match = linkRe.exec(content)) !== null) {
+      const rawTarget = match[1];
+      if (/^(https?:|mailto:|data:)/i.test(rawTarget)) continue;
+      const normalizedTarget = path.posix.normalize(
+        rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(fromDir, rawTarget)
+      );
+      addEdge(fileNodeId, `file:${normalizedTarget}`, 'REFERENCES');
+    }
 
-  const repoPathRe = /`((?:src|docs|skills|evals|scripts|config)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`/g;
-  while ((match = repoPathRe.exec(content)) !== null) {
-    addEdge(fileNodeId, `file:${match[1]}`, 'REFERENCES');
-  }
+    const repoPathRe = /`((?:src|docs|skills|evals|scripts|config)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`/g;
+    while ((match = repoPathRe.exec(content)) !== null) {
+      addEdge(fileNodeId, `file:${match[1]}`, 'REFERENCES');
+    }
 
-  const skillRefRe = /skills\/([a-z0-9-]+)(?:\/SKILL\.md)?/g;
-  while ((match = skillRefRe.exec(content)) !== null) {
-    const candidate = `skills/${match[1]}/SKILL.md`;
-    const targetId = knownFiles.size === 0 || knownFiles.has(candidate)
-      ? `file:${candidate}`
-      : `skill:${match[1]}`;
-    addEdge(fileNodeId, targetId, 'REQUIRES_SKILL');
-  }
+    const skillRefRe = /skills\/([a-z0-9-]+)(?:\/SKILL\.md)?/g;
+    while ((match = skillRefRe.exec(content)) !== null) {
+      const candidate = `skills/${match[1]}/SKILL.md`;
+      const targetId = knownFiles.size === 0 || knownFiles.has(candidate)
+        ? `file:${candidate}`
+        : `skill:${match[1]}`;
+      addEdge(fileNodeId, targetId, 'REQUIRES_SKILL');
+    }
 
-  if (options.sourceKind === 'adr') {
-    const supersedesRe = /Supersedes\s+(?:\[[^\]]*\]\(([^)]+)\)|`?(\d{4}[^`\s)]*\.md)`?)/gi;
-    while ((match = supersedesRe.exec(content)) !== null) {
-      const target = match[1] || match[2];
-      if (target) {
-        const resolved = target.includes('/')
-          ? path.posix.normalize(path.posix.join(fromDir, target))
-          : `docs/adr/${target}`;
-        addEdge(fileNodeId, `file:${resolved}`, 'SUPERSEDES');
+    if (options.sourceKind === 'adr') {
+      const supersedesRe = /Supersedes\s+(?:\[[^\]]*\]\(([^)]+)\)|`?(\d{4}[^`\s)]*\.md)`?)/gi;
+      while ((match = supersedesRe.exec(content)) !== null) {
+        const target = match[1] || match[2];
+        if (target) {
+          const resolved = target.includes('/')
+            ? path.posix.normalize(path.posix.join(fromDir, target))
+            : `docs/adr/${target}`;
+          addEdge(fileNodeId, `file:${resolved}`, 'SUPERSEDES');
+        }
       }
     }
   }
