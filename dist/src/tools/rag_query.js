@@ -147,6 +147,8 @@ class RagQueryTool extends BaseTool_1.BaseTool {
             ? await activeRetriever.retrieveWithFallback(args.query, {
                 tiers: tiersFilter,
                 topK: args.top_k,
+                maxSearchResults: cfg.maxSearchResults,
+                maxFetchPages: cfg.maxFetchPages,
                 signal: context.signal,
             })
             : {

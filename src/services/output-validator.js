@@ -71,7 +71,7 @@ async function validate(projectDir, timeoutMs = 30000) {
       success,
       status,
       exit_code: exitCode,
-      output: output.slice(0, 500),
+      output: success ? output.slice(0, 500) : (output.length > 2000 ? output.slice(-2000) : output),
       elapsed_ms,
       critical: step.critical
     };

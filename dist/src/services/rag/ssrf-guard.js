@@ -297,10 +297,14 @@ function defaultHttpRequestExecutor(url, opts) {
             opts.signal?.removeEventListener('abort', onExternalAbort);
             resolve(res);
         };
+        const headers = { ...opts.headers };
+        if (opts.body !== undefined && !headers['Content-Length'] && !headers['content-length']) {
+            headers['Content-Length'] = String(Buffer.byteLength(opts.body, 'utf8'));
+        }
         const reqFn = url.protocol === 'https:' ? https_1.default.request : http_1.default.request;
         const req = reqFn(url, {
             method: opts.method,
-            headers: opts.headers,
+            headers,
             lookup: opts.lookup,
             servername: url.protocol === 'https:' ? url.hostname : undefined,
         });

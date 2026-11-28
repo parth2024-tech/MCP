@@ -128,7 +128,7 @@ class FirecrawlProvider {
         this.spendPolicy = options.spendPolicy ?? { maxDailyUsd: 1.0, maxCallsPerDay: 50 };
         this.searchCostUsd = options.searchCostUsd ?? 0.01;
         this.scrapeCostUsd = options.scrapeCostUsd ?? 0.01;
-        this.baseUrl = (options.baseUrl ?? 'https://api.firecrawl.dev/v1').replace(/\/+$/, '');
+        this.baseUrl = (options.baseUrl ?? 'https://api.firecrawl.dev/v2').replace(/\/+$/, '');
         this.defaultTtlSeconds = options.defaultTtlSeconds ?? exports.DEFAULT_TIER3_TTL_SECONDS;
         this.dnsResolver = options.dnsResolver;
         this.requestExecutor = options.requestExecutor;
@@ -147,25 +147,34 @@ class FirecrawlProvider {
             throw new SpendCapExceededError(this.id, budget.reason ?? 'Daily spend cap exceeded');
         }
         return this.breaker.call(async () => {
+            const clampedLimit = Math.min(5, Math.max(1, opts.limit));
             const res = await (0, ssrf_guard_1.ssrfSafeFetch)(`${this.baseUrl}/search`, {
                 method: 'POST',
                 headers: {
                     Authorization: `Bearer ${this.apiKey}`,
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ query, limit: Math.min(10, Math.max(1, opts.limit)) }),
+                body: JSON.stringify({ query, limit: clampedLimit }),
                 acceptJson: true,
                 signal: opts.signal,
                 dnsResolver: this.dnsResolver,
                 requestExecutor: this.requestExecutor,
             });
             const parsed = JSON.parse(res.bodyText);
-            return (parsed.data ?? [])
-                .filter((d) => typeof d.url === 'string')
-                .slice(0, opts.limit)
+            if (parsed.success === false) {
+                throw new Error(parsed.error ?? 'Firecrawl search returned success=false');
+            }
+            const rawItems = Array.isArray(parsed.data)
+                ? parsed.data
+                : Array.isArray(parsed.data?.web)
+                    ? parsed.data.web
+                    : [];
+            return rawItems
+                .filter((d) => Boolean(d) && typeof d.url === 'string' && d.url.length > 0)
+                .slice(0, clampedLimit)
                 .map((d) => ({
                 url: d.url,
-                title: d.title ?? d.url,
+                title: d.title ?? d.metadata?.title ?? d.url,
                 snippet: d.description ?? '',
             }));
         });
@@ -185,7 +194,7 @@ class FirecrawlProvider {
                     Authorization: `Bearer ${this.apiKey}`,
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ url, formats: ['markdown'] }),
+                body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: true }),
                 totalTimeoutMs: opts.timeoutMs || ssrf_guard_1.DEFAULT_TOTAL_TIMEOUT_MS,
                 maxBytes: opts.maxBytes || ssrf_guard_1.DEFAULT_MAX_BYTES,
                 acceptJson: true,
@@ -194,10 +203,13 @@ class FirecrawlProvider {
                 requestExecutor: this.requestExecutor,
             });
             const parsed = JSON.parse(res.bodyText);
+            if (parsed.success === false) {
+                throw new Error(parsed.error ?? 'Firecrawl scrape returned success=false');
+            }
             const rawMd = parsed.data?.markdown ?? '';
             const clean = (0, web_sanitizer_1.sanitizeToCleanMarkdown)(rawMd, 'text/markdown', parsed.data?.metadata?.title ?? url);
             return {
-                canonicalUrl: parsed.data?.metadata?.sourceURL ?? url,
+                canonicalUrl: parsed.data?.metadata?.sourceURL ?? parsed.data?.metadata?.url ?? url,
                 title: clean.title,
                 markdown: clean.markdown,
                 contentHash: clean.contentHash,

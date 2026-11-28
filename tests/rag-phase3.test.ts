@@ -679,4 +679,89 @@ describe('Phase 3 Confidence-Gated Web Fallback & SSRF Hardening', () => {
     expect(downgraded.ingestedCount).toBe(1);
     expect(downgraded.gate.decision).toBe('ABSTAIN');
   });
+
+  it('parses Firecrawl v2 /v2/search (data.web[]) and /v2/scrape (data.markdown) shapes and enforces caps', async () => {
+    const requestedUrls: string[] = [];
+    const requestBodies: Record<string, unknown>[] = [];
+
+    const fc = new FirecrawlProvider({
+      store,
+      apiKey: 'fc-test-key',
+      dnsResolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      requestExecutor: async (url, reqOpts) => {
+        requestedUrls.push(url.toString());
+        if (reqOpts.body) {
+          requestBodies.push(JSON.parse(reqOpts.body) as Record<string, unknown>);
+        }
+        if (url.pathname === '/v2/search') {
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: Buffer.from(
+              JSON.stringify({
+                success: true,
+                data: {
+                  web: [
+                    {
+                      url: 'https://vitest.dev/blog/vitest-3-0',
+                      title: 'Vitest 3.0 Release Notes',
+                      description: 'Vitest 3.0 introduces workspace improvements and browser mode updates.',
+                    },
+                    {
+                      url: 'https://github.com/vitest-dev/vitest/releases',
+                      title: 'Vitest Releases',
+                      description: 'Changelog',
+                    },
+                  ],
+                },
+              })
+            ),
+          };
+        }
+        if (url.pathname === '/v2/scrape') {
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: Buffer.from(
+              JSON.stringify({
+                success: true,
+                data: {
+                  markdown: '# Vitest 3.0\n\nVitest 3.0 added new browser locators and faster reporter output.',
+                  metadata: {
+                    title: 'Vitest 3.0 Release Notes',
+                    sourceURL: 'https://vitest.dev/blog/vitest-3-0',
+                    statusCode: 200,
+                  },
+                },
+              })
+            ),
+          };
+        }
+        return { statusCode: 404, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') };
+      },
+    });
+
+    // Limit > 5 gets clamped conservatively to 5
+    const hits = await fc.search('Vitest 3.0 release notes', { limit: 10 });
+    expect(requestedUrls[0]).toBe('https://api.firecrawl.dev/v2/search');
+    expect(requestBodies[0]).toEqual({ query: 'Vitest 3.0 release notes', limit: 5 });
+    expect(hits).toHaveLength(2);
+    expect(hits[0]).toEqual({
+      url: 'https://vitest.dev/blog/vitest-3-0',
+      title: 'Vitest 3.0 Release Notes',
+      snippet: 'Vitest 3.0 introduces workspace improvements and browser mode updates.',
+    });
+
+    const page = await fc.fetchPage(hits[0].url, { maxBytes: 1_572_864, timeoutMs: 8000 });
+    expect(requestedUrls[1]).toBe('https://api.firecrawl.dev/v2/scrape');
+    expect(requestBodies[1]).toEqual({
+      url: 'https://vitest.dev/blog/vitest-3-0',
+      formats: ['markdown'],
+      onlyMainContent: true,
+    });
+    expect(page.canonicalUrl).toBe('https://vitest.dev/blog/vitest-3-0');
+    expect(page.title).toBe('Vitest 3.0');
+    expect(page.markdown).toContain('Vitest 3.0 added new browser locators');
+    expect(page.statusCode).toBe(200);
+  });
 });

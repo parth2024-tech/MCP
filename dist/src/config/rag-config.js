@@ -29,6 +29,14 @@ function getRagRuntimeConfig() {
     const defaultMaxTokens = Number.isFinite(parsedTokens) && parsedTokens >= 200 && parsedTokens <= 8000
         ? parsedTokens
         : 2400;
+    const parsedSearch = Number.parseInt(process.env.ASE_RAG_MAX_SEARCH_RESULTS ?? '3', 10);
+    const maxSearchResults = Number.isFinite(parsedSearch)
+        ? Math.min(5, Math.max(1, parsedSearch))
+        : 3;
+    const parsedFetch = Number.parseInt(process.env.ASE_RAG_MAX_FETCH_PAGES ?? '2', 10);
+    const maxFetchPages = Number.isFinite(parsedFetch)
+        ? Math.min(3, Math.max(1, parsedFetch))
+        : 2;
     return {
         defaultDbPath,
         aseHomeDbPath,
@@ -36,5 +44,7 @@ function getRagRuntimeConfig() {
         firecrawlApiKey: process.env.FIRECRAWL_API_KEY?.trim() ?? '',
         allowWebFallbackByDefault: process.env.ASE_RAG_ALLOW_WEB_FALLBACK !== 'false',
         defaultMaxTokens,
+        maxSearchResults,
+        maxFetchPages,
     };
 }

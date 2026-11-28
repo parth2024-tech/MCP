@@ -747,12 +747,25 @@ export class ContextPacker {
       }
     }
 
-    // Reserve minimal budget for synthesis separator tokens
+    // Reserve minimal budget for synthesis separator tokens + uncontradicted Tier 3 reservation
+    const reserveWebBudget = mmrSelected.some(
+      (m) => m.record.tier === 3 && !contradictedByMap.has(m.record.parentId)
+    );
+    const tier3BudgetHoldback =
+      reserveWebBudget && maxTotalTokens >= 400
+        ? Math.min(650, Math.floor(maxTotalTokens * 0.28))
+        : 0;
+    const perItemCap =
+      mmrSelected.length >= 3 && maxTotalTokens >= 600
+        ? Math.max(250, Math.floor(maxTotalTokens * 0.28))
+        : maxTotalTokens;
+
     const evidence: PackedEvidenceItem[] = [];
     let usedTokens = 0;
     let nextCitNum = 1;
 
-    for (const c of mmrSelected) {
+    for (let idx = 0; idx < mmrSelected.length; idx++) {
+      const c = mmrSelected[idx];
       const rec = c.record;
       const contradictionInfo = contradictedByMap.get(rec.parentId);
       if (dropContradictedTier3 && rec.tier === 3 && contradictionInfo) {
@@ -761,11 +774,14 @@ export class ContextPacker {
       }
 
       const separatorTokens = evidence.length > 0 ? 2 : 0; // '\n\n'
-      const remainingBudget = maxTotalTokens - usedTokens - separatorTokens;
+      const budgetCeiling = rec.tier < 3 ? maxTotalTokens - tier3BudgetHoldback : maxTotalTokens;
+      const remainingBudget = budgetCeiling - usedTokens - separatorTokens;
       if (remainingBudget <= 0) {
         droppedParentIds.push(rec.parentId);
         continue;
       }
+      const hasMoreAfter = idx < mmrSelected.length - 1;
+      const effectiveItemLimit = hasMoreAfter ? Math.min(remainingBudget, perItemCap) : remainingBudget;
 
       const citationId = `[E${nextCitNum}]`;
       const winnerIdx = contradictionInfo ? contradictionInfo.citationIdx : -1;
@@ -796,7 +812,7 @@ export class ContextPacker {
         buildWrapped = (body: string): string => `${header}\n${body}`;
       }
 
-      const bodyBudget = remainingBudget - wrapperOverheadTokens;
+      const bodyBudget = effectiveItemLimit - wrapperOverheadTokens;
       if (bodyBudget < 12) {
         droppedParentIds.push(rec.parentId);
         continue;
@@ -806,7 +822,7 @@ export class ContextPacker {
       const wrappedContent = buildWrapped(fitted.text);
       const itemTokens = tokenEstimator(wrappedContent);
 
-      if (usedTokens + separatorTokens + itemTokens > maxTotalTokens) {
+      if (usedTokens + separatorTokens + itemTokens > budgetCeiling) {
         droppedParentIds.push(rec.parentId);
         continue;
       }

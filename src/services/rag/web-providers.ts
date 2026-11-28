@@ -197,7 +197,7 @@ export class FirecrawlProvider implements WebFetcherProvider {
     this.spendPolicy = options.spendPolicy ?? { maxDailyUsd: 1.0, maxCallsPerDay: 50 };
     this.searchCostUsd = options.searchCostUsd ?? 0.01;
     this.scrapeCostUsd = options.scrapeCostUsd ?? 0.01;
-    this.baseUrl = (options.baseUrl ?? 'https://api.firecrawl.dev/v1').replace(/\/+$/, '');
+    this.baseUrl = (options.baseUrl ?? 'https://api.firecrawl.dev/v2').replace(/\/+$/, '');
     this.defaultTtlSeconds = options.defaultTtlSeconds ?? DEFAULT_TIER3_TTL_SECONDS;
     this.dnsResolver = options.dnsResolver;
     this.requestExecutor = options.requestExecutor;
@@ -221,13 +221,14 @@ export class FirecrawlProvider implements WebFetcherProvider {
     }
 
     return this.breaker.call(async () => {
+      const clampedLimit = Math.min(5, Math.max(1, opts.limit));
       const res = await ssrfSafeFetch(`${this.baseUrl}/search`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ query, limit: Math.min(10, Math.max(1, opts.limit)) }),
+        body: JSON.stringify({ query, limit: clampedLimit }),
         acceptJson: true,
         signal: opts.signal,
         dnsResolver: this.dnsResolver,
@@ -235,14 +236,29 @@ export class FirecrawlProvider implements WebFetcherProvider {
       });
 
       const parsed = JSON.parse(res.bodyText) as {
-        data?: Array<{ url?: string; title?: string; description?: string }>;
+        success?: boolean;
+        error?: string;
+        data?:
+          | Array<{ url?: string; title?: string; description?: string; metadata?: { title?: string } }>
+          | { web?: Array<{ url?: string; title?: string; description?: string; metadata?: { title?: string } }> };
       };
-      return (parsed.data ?? [])
-        .filter((d): d is { url: string; title?: string; description?: string } => typeof d.url === 'string')
-        .slice(0, opts.limit)
+      if (parsed.success === false) {
+        throw new Error(parsed.error ?? 'Firecrawl search returned success=false');
+      }
+      const rawItems = Array.isArray(parsed.data)
+        ? parsed.data
+        : Array.isArray(parsed.data?.web)
+          ? parsed.data.web
+          : [];
+      return rawItems
+        .filter(
+          (d): d is { url: string; title?: string; description?: string; metadata?: { title?: string } } =>
+            Boolean(d) && typeof d.url === 'string' && d.url.length > 0
+        )
+        .slice(0, clampedLimit)
         .map((d) => ({
           url: d.url,
-          title: d.title ?? d.url,
+          title: d.title ?? d.metadata?.title ?? d.url,
           snippet: d.description ?? '',
         }));
     });
@@ -267,7 +283,7 @@ export class FirecrawlProvider implements WebFetcherProvider {
           Authorization: `Bearer ${this.apiKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ url, formats: ['markdown'] }),
+        body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: true }),
         totalTimeoutMs: opts.timeoutMs || DEFAULT_TOTAL_TIMEOUT_MS,
         maxBytes: opts.maxBytes || DEFAULT_MAX_BYTES,
         acceptJson: true,
@@ -277,8 +293,16 @@ export class FirecrawlProvider implements WebFetcherProvider {
       });
 
       const parsed = JSON.parse(res.bodyText) as {
-        data?: { markdown?: string; metadata?: { title?: string; sourceURL?: string; statusCode?: number } };
+        success?: boolean;
+        error?: string;
+        data?: {
+          markdown?: string;
+          metadata?: { title?: string; sourceURL?: string; url?: string; statusCode?: number };
+        };
       };
+      if (parsed.success === false) {
+        throw new Error(parsed.error ?? 'Firecrawl scrape returned success=false');
+      }
       const rawMd = parsed.data?.markdown ?? '';
       const clean = sanitizeToCleanMarkdown(
         rawMd,
@@ -286,7 +310,7 @@ export class FirecrawlProvider implements WebFetcherProvider {
         parsed.data?.metadata?.title ?? url
       );
       return {
-        canonicalUrl: parsed.data?.metadata?.sourceURL ?? url,
+        canonicalUrl: parsed.data?.metadata?.sourceURL ?? parsed.data?.metadata?.url ?? url,
         title: clean.title,
         markdown: clean.markdown,
         contentHash: clean.contentHash,

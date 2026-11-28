@@ -372,10 +372,15 @@ export function defaultHttpRequestExecutor(
       resolve(res);
     };
 
+    const headers: Record<string, string> = { ...opts.headers };
+    if (opts.body !== undefined && !headers['Content-Length'] && !headers['content-length']) {
+      headers['Content-Length'] = String(Buffer.byteLength(opts.body, 'utf8'));
+    }
+
     const reqFn = url.protocol === 'https:' ? https.request : http.request;
     const req = reqFn(url, {
       method: opts.method,
-      headers: opts.headers,
+      headers,
       lookup: opts.lookup as unknown as typeof dns.lookup,
       servername: url.protocol === 'https:' ? url.hostname : undefined,
     });

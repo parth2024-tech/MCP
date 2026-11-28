@@ -13,6 +13,8 @@ export interface RagRuntimeConfig {
   readonly firecrawlApiKey: string;
   readonly allowWebFallbackByDefault: boolean;
   readonly defaultMaxTokens: number;
+  readonly maxSearchResults: number;
+  readonly maxFetchPages: number;
 }
 
 export function getRagRuntimeConfig(): RagRuntimeConfig {
@@ -38,6 +40,16 @@ export function getRagRuntimeConfig(): RagRuntimeConfig {
       ? parsedTokens
       : 2400;
 
+  const parsedSearch = Number.parseInt(process.env.ASE_RAG_MAX_SEARCH_RESULTS ?? '3', 10);
+  const maxSearchResults = Number.isFinite(parsedSearch)
+    ? Math.min(5, Math.max(1, parsedSearch))
+    : 3;
+
+  const parsedFetch = Number.parseInt(process.env.ASE_RAG_MAX_FETCH_PAGES ?? '2', 10);
+  const maxFetchPages = Number.isFinite(parsedFetch)
+    ? Math.min(3, Math.max(1, parsedFetch))
+    : 2;
+
   return {
     defaultDbPath,
     aseHomeDbPath,
@@ -45,5 +57,7 @@ export function getRagRuntimeConfig(): RagRuntimeConfig {
     firecrawlApiKey: process.env.FIRECRAWL_API_KEY?.trim() ?? '',
     allowWebFallbackByDefault: process.env.ASE_RAG_ALLOW_WEB_FALLBACK !== 'false',
     defaultMaxTokens,
+    maxSearchResults,
+    maxFetchPages,
   };
 }

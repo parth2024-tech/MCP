@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getRagRuntimeConfig } from '../src/config/rag-config';
 import { Container } from '../src/core/Container';
 import type { ToolContext } from '../src/core/BaseTool';
 import { buildAbstentionResponse, verifyGroundedAnswer } from '../src/services/rag/answer-verifier';
@@ -12,7 +13,7 @@ import {
 } from '../src/services/rag/context-packer';
 import { HybridRetriever, NoopReranker } from '../src/services/rag/hybrid-retriever';
 import { EMBED_DIMS, RagStore } from '../src/services/rag/rag-store';
-import { BraveFetchProvider } from '../src/services/rag/web-providers';
+import { BraveFetchProvider, FirecrawlProvider } from '../src/services/rag/web-providers';
 import RagQueryTool from '../src/tools/rag_query';
 import type { EmbeddingProvider } from '../src/types/rag-providers';
 
@@ -707,5 +708,129 @@ describe('Phase 4 Context Packing, Authority Conflict Resolution, Answer Verific
     expect(tier3Evidence).toBeDefined();
     expect(tier3Evidence?.untrustedQuarantined).toBe(true);
     expect(webRes.formattedContext).toContain('<<<UNTRUSTED_TIER3_WEB_EVIDENCE');
+  });
+
+  it('auto-selects FirecrawlProvider when FIRECRAWL_API_KEY is set and BRAVE_API_KEY is unset with conservative caps', () => {
+    const prevBrave = process.env.BRAVE_API_KEY;
+    const prevFc = process.env.FIRECRAWL_API_KEY;
+    const prevSearch = process.env.ASE_RAG_MAX_SEARCH_RESULTS;
+    const prevFetch = process.env.ASE_RAG_MAX_FETCH_PAGES;
+    try {
+      delete process.env.BRAVE_API_KEY;
+      process.env.FIRECRAWL_API_KEY = 'fc-unit-test-dummy-key';
+      delete process.env.ASE_RAG_MAX_SEARCH_RESULTS;
+      delete process.env.ASE_RAG_MAX_FETCH_PAGES;
+
+      const cfg = getRagRuntimeConfig();
+      expect(cfg.braveApiKey).toBe('');
+      expect(cfg.firecrawlApiKey).toBe('fc-unit-test-dummy-key');
+      expect(cfg.maxSearchResults).toBeLessThanOrEqual(5);
+      expect(cfg.maxSearchResults).toBeGreaterThanOrEqual(1);
+      expect(cfg.maxFetchPages).toBeLessThanOrEqual(3);
+      expect(cfg.maxFetchPages).toBeGreaterThanOrEqual(1);
+
+      const tool = new RagQueryTool() as unknown as {
+        getWebFetcher: (ctx: ToolContext, s: RagStore, allow: boolean) => unknown;
+      };
+      const provider = tool.getWebFetcher({ container: new Container(), reqId: 'fc-select' }, store, true);
+      expect(provider).toBeInstanceOf(FirecrawlProvider);
+    } finally {
+      if (prevBrave === undefined) delete process.env.BRAVE_API_KEY;
+      else process.env.BRAVE_API_KEY = prevBrave;
+      if (prevFc === undefined) delete process.env.FIRECRAWL_API_KEY;
+      else process.env.FIRECRAWL_API_KEY = prevFc;
+      if (prevSearch === undefined) delete process.env.ASE_RAG_MAX_SEARCH_RESULTS;
+      else process.env.ASE_RAG_MAX_SEARCH_RESULTS = prevSearch;
+      if (prevFetch === undefined) delete process.env.ASE_RAG_MAX_FETCH_PAGES;
+      else process.env.ASE_RAG_MAX_FETCH_PAGES = prevFetch;
+    }
+  });
+
+  it('prevents verbose Tier 1 sections from starving uncontradicted Tier 3 web evidence under budget', () => {
+    const now = Date.now();
+    const packer = new ContextPacker();
+    const verboseBody = Array.from(
+      { length: 45 },
+      (_, i) => `Paragraph ${i}: General TypeScript workspace setup notes without release specifics.`
+    ).join('\n');
+
+    const bundle = packer.packHydrated(
+      'What new features were released in Vitest 3.0?',
+      {
+        decision: 'HIT',
+        reason: 'OK',
+        topConfidence: 0.75,
+        entityCoverage: 1,
+        missingInternalEntities: [],
+        requiresFreshness: false,
+      },
+      [
+        {
+          parentId: 101,
+          docId: 1,
+          tier: 1,
+          authorityRank: 85,
+          canonicalUri: 'skills/ts-scaffold/SKILL.md',
+          sourceKind: 'skill',
+          title: 'TS Scaffold',
+          version: 'HEAD',
+          updatedAt: now,
+          expiresAt: null,
+          sectionKey: 's1',
+          headingPath: 'Setup',
+          startLine: 1,
+          endLine: 45,
+          tokenCount: 1000,
+          content: verboseBody,
+          supersededBy: [],
+        },
+        {
+          parentId: 102,
+          docId: 2,
+          tier: 1,
+          authorityRank: 85,
+          canonicalUri: 'skills/bun-dev/SKILL.md',
+          sourceKind: 'skill',
+          title: 'Bun Dev',
+          version: 'HEAD',
+          updatedAt: now,
+          expiresAt: null,
+          sectionKey: 's2',
+          headingPath: 'Testing',
+          startLine: 1,
+          endLine: 45,
+          tokenCount: 1000,
+          content: verboseBody.replace(/TypeScript/g, 'Bun'),
+          supersededBy: [],
+        },
+        {
+          parentId: 201,
+          docId: 3,
+          tier: 3,
+          authorityRank: 20,
+          canonicalUri: 'https://vitest.dev/blog/vitest-3',
+          sourceKind: 'web',
+          title: 'Vitest 3.0',
+          version: 'live',
+          updatedAt: now,
+          expiresAt: now + 86_400_000,
+          sectionKey: 'w1',
+          headingPath: 'Vitest 3.0',
+          startLine: 1,
+          endLine: 10,
+          tokenCount: 120,
+          content: 'Vitest 3.0 introduced workspace projects and new browser locators.',
+          supersededBy: [],
+        },
+      ],
+      new Map([[101, 0.03], [102, 0.025], [201, 0.04]]),
+      { maxTotalTokens: 900 }
+    );
+
+    const tier3Item = bundle.evidence.find((e) => e.tier === 3);
+    expect(tier3Item).toBeDefined();
+    expect(tier3Item?.untrustedQuarantined).toBe(true);
+    expect(bundle.formattedContext).toContain('<<<UNTRUSTED_TIER3_WEB_EVIDENCE');
+    expect(bundle.totalTokens).toBeLessThanOrEqual(900);
   });
 });
