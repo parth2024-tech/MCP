@@ -141,6 +141,7 @@ describe('Phase 3 Confidence-Gated Web Fallback & SSRF Hardening', () => {
       '127.0.0.1',
       '127.255.0.1',
       '0.0.0.0',
+      '0.10.20.30',
       '10.0.0.1',
       '172.16.0.1',
       '172.31.255.254',
@@ -148,8 +149,15 @@ describe('Phase 3 Confidence-Gated Web Fallback & SSRF Hardening', () => {
       '169.254.169.254',
       '100.64.0.1',
       '100.127.255.254',
+      '224.0.0.1',
+      '239.255.255.250',
       '::1',
       '::',
+      '64:ff9b::8.8.8.8',
+      '64:ff9b::127.0.0.1',
+      '64:ff9b:1::1',
+      'ff00::1',
+      'ff02::1',
       'fc00::1',
       'fd12:3456:789a::1',
       'fe80::1%lo',
@@ -589,5 +597,86 @@ describe('Phase 3 Confidence-Gated Web Fallback & SSRF Hardening', () => {
       await expect(fcFail.search('q', { limit: 2 })).rejects.toThrow();
     }
     await expect(fcFail.search('q', { limit: 2 })).rejects.toThrow(/CircuitBreaker OPEN/);
+  });
+
+  it('downgrades retrieveWithFallback to ABSTAIN when scraped Tier 3 pages fail relevance or entity grounding', async () => {
+    const provider = makeMockEmbeddingProvider({
+      'Playwright 1.59': 202,
+      'irrelevant recipe': 909,
+    });
+    store.verifyOrInitModelMeta(provider.pin);
+
+    store.upsertDocument({
+      tier: 1,
+      authorityRank: 75,
+      canonicalUri: 'docs/testing.md',
+      sourceKind: 'doc',
+      title: 'Testing Docs',
+      version: 'HEAD',
+      contentHash: 'h-testdoc',
+      updatedAt: Date.now(),
+      expiresAt: null,
+      parents: [
+        {
+          sectionKey: 't1',
+          headingPath: 'Testing',
+          startLine: 1,
+          endLine: 3,
+          tokenCount: 15,
+          content: 'Unit tests run with Vitest and Node.',
+          children: [
+            {
+              chunkIndex: 0,
+              metadataPrefix: '[T1|doc] docs/testing.md',
+              bodyText: 'Unit tests run with Vitest and Node.',
+              indexedText: '[T1|doc] docs/testing.md\nUnit tests run with Vitest and Node.',
+              symbolTokens: 'vitest node testing',
+              wordpieceCount: 12,
+              embedding: await provider.embed('Unit tests run with Vitest'),
+            },
+          ],
+        },
+      ],
+      nodes: [],
+      edges: [],
+    });
+
+    const lowQualityBrave = new BraveFetchProvider({
+      store,
+      apiKey: 'brave-key',
+      dnsResolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      requestExecutor: async (url) => {
+        if (url.hostname === 'api.search.brave.com') {
+          return {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: Buffer.from(
+              JSON.stringify({
+                web: {
+                  results: [
+                    { url: 'https://blog.example.com/unrelated', title: 'Sourdough Bread', description: 'baking' },
+                  ],
+                },
+              })
+            ),
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: Buffer.from(
+            '<html><title>Sourdough Bread</title><body><p>irrelevant recipe for sourdough starter hydration ratios</p></body></html>'
+          ),
+        };
+      },
+    });
+
+    const retriever = new HybridRetriever(store, provider, new NoopReranker(), {}, lowQualityBrave);
+    const downgraded = await retriever.retrieveWithFallback(
+      'What new locator assertion landed in Playwright 1.59 traceViewer?'
+    );
+    expect(downgraded.fallbackTriggered).toBe(true);
+    expect(downgraded.ingestedCount).toBe(1);
+    expect(downgraded.gate.decision).toBe('ABSTAIN');
   });
 });

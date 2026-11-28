@@ -19,6 +19,7 @@ import { RagStore } from '../../src/services/rag/rag-store';
 import { createPinnedEmbeddingProvider } from '../../src/services/rag/pinned-embedder-adapter';
 import { Tier1Indexer } from '../../src/services/rag/tier1-indexer';
 import { HybridRetriever, NoopReranker, type HybridRetrieverConfig } from '../../src/services/rag/hybrid-retriever';
+import { ContextPacker } from '../../src/services/rag/context-packer';
 import type { ConfidenceGateDecision } from '../../src/types/rag-providers';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -56,6 +57,9 @@ interface CaseEvalOutcome {
   readonly gatePass: boolean;
   readonly pass: boolean;
   readonly latencyMs: number;
+  readonly packLatencyMs: number;
+  readonly budgetRespected: boolean;
+  readonly abstainClean: boolean;
 }
 
 function getArg(flag: string, fallback?: string): string | undefined {
@@ -116,6 +120,10 @@ function summarize(outcomes: readonly CaseEvalOutcome[]) {
   const class4FallbackRate = avg(class4.map((o) => (o.gatePass ? 1 : 0)));
   const class5AbstainRate = avg(class5.map((o) => (o.gatePass ? 1 : 0)));
   const latencies = outcomes.map((o) => o.latencyMs);
+  const packLatencies = outcomes.map((o) => o.packLatencyMs);
+  const e2eLatencies = outcomes.map((o) => o.latencyMs + o.packLatencyMs);
+  const allBudgetsRespected = outcomes.every((o) => o.budgetRespected);
+  const allAbstainsClean = outcomes.every((o) => o.abstainClean);
 
   const gates = {
     recallAt10_gte_0_90: recallAt10 >= 0.9,
@@ -123,6 +131,9 @@ function summarize(outcomes: readonly CaseEvalOutcome[]) {
     class4_gte_0_90: class4.length === 0 ? true : class4FallbackRate >= 0.9,
     class5_gte_0_95: class5.length === 0 ? true : class5AbstainRate >= 0.95,
     p95_lte_60ms: percentile(latencies, 95) <= 60,
+    packP95_lte_5ms: percentile(packLatencies, 95) <= 5,
+    e2eP95_lte_60ms: percentile(e2eLatencies, 95) <= 60,
+    budgetsAndAbstainClean: allBudgetsRespected && allAbstainsClean,
   };
 
   return {
@@ -136,6 +147,9 @@ function summarize(outcomes: readonly CaseEvalOutcome[]) {
     class5AbstainRate,
     latencyP50Ms: percentile(latencies, 50),
     latencyP95Ms: percentile(latencies, 95),
+    packLatencyP50Ms: percentile(packLatencies, 50),
+    packLatencyP95Ms: percentile(packLatencies, 95),
+    e2eLatencyP95Ms: percentile(e2eLatencies, 95),
     classBreakdown,
     gates,
     allGatesPassed: Object.values(gates).every(Boolean),
@@ -180,16 +194,17 @@ async function main(): Promise<void> {
     store.verifyOrInitModelMeta(embedder.pin);
   }
 
-  // Warm vector cache + ONNX pipeline once outside per-query latency measurement
-  await embedder.embed('warmup query');
-  store.searchDense(await embedder.embed('warmup query'), { limit: 1 });
-
   const reranker = new NoopReranker();
   const retriever = new HybridRetriever(store, embedder, reranker, config);
+  const packer = new ContextPacker();
+  // Warm full retrieval + packing pipeline once outside per-query latency measurement
+  const warmRes = await retriever.retrieve('warmup query', { topK: 10 });
+  packer.packFromStore(store, 'warmup query', warmRes.gate, warmRes.results, { maxTotalTokens: 2400 });
   const outcomes: CaseEvalOutcome[] = [];
 
   for (const tc of selectedCases) {
     const res = await retriever.retrieve(tc.query, { topK: 10 });
+    const bundle = packer.packFromStore(store, tc.query, res.gate, res.results, { maxTotalTokens: 2400 });
     const topUris: string[] = [];
     const seenUri = new Set<string>();
     for (const item of res.results) {
@@ -245,6 +260,9 @@ async function main(): Promise<void> {
       gatePass,
       pass,
       latencyMs: res.latencyMs,
+      packLatencyMs: bundle.packLatencyMs,
+      budgetRespected: bundle.totalTokens <= bundle.maxTotalTokens,
+      abstainClean: res.gate.decision === 'ABSTAIN' ? bundle.evidence.length === 0 : true,
     });
   }
 

@@ -215,6 +215,23 @@ export interface ParentRecord {
   readonly endLine: number;
   readonly tokenCount: number;
   readonly content: string;
+  readonly updatedAt?: number;
+  readonly expiresAt?: number | null;
+}
+
+export interface SupersessionEdgeSummary {
+  readonly byDocId: number;
+  readonly byUri: string;
+  readonly byTitle: string;
+  readonly byTier: TrustTier;
+  readonly byAuthorityRank: number;
+}
+
+export interface HydratedParentRecord extends ParentRecord {
+  readonly title: string;
+  readonly updatedAt: number;
+  readonly expiresAt: number | null;
+  readonly supersededBy: readonly SupersessionEdgeSummary[];
 }
 
 export interface GraphNeighbor {

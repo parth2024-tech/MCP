@@ -5,10 +5,12 @@ import type {
   DocumentUpsertInput,
   EdgeType,
   GraphNeighbor,
+  HydratedParentRecord,
   ModelPinInfo,
   ParentRecord,
   SourceKind,
   SpendGuardPolicy,
+  SupersessionEdgeSummary,
   TrustTier,
   VectorSearchHit,
 } from '../../types/rag-providers';
@@ -213,6 +215,14 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_nodes_label ON rag_nodes (label);
+      CREATE INDEX IF NOT EXISTS idx_nodes_parent ON rag_nodes (parent_id) WHERE parent_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_docs_canonical ON rag_documents (canonical_uri);
+    `,
+  },
 ];
 
 interface CachedChunkMeta {
@@ -308,6 +318,10 @@ export class RagStore {
   private cachedDataVersion = -1;
   private cachedVectors: Float32Array = new Float32Array(0);
   private cachedMeta: CachedChunkMeta[] = [];
+  private cachedTiers: Uint8Array = new Uint8Array(0);
+  private cachedExpiresAt: Float64Array = new Float64Array(0);
+  private hasAnyTier3Cached = false;
+  private readonly hydratedStmtCache = new Map<number, SqliteStatement<number[], any>>();
 
   constructor(dbPath?: string) {
     const resolvedPath = dbPath ?? path.join(getAseHome(), 'rag.db');
@@ -610,6 +624,9 @@ export class RagStore {
     this.cachedDataVersion = -1;
     this.cachedVectors = new Float32Array(0);
     this.cachedMeta = [];
+    this.cachedTiers = new Uint8Array(0);
+    this.cachedExpiresAt = new Float64Array(0);
+    this.hasAnyTier3Cached = false;
   }
 
   private ensureVectorCache(nowMs: number): void {
@@ -647,10 +664,16 @@ export class RagStore {
 
     const vectors = new Float32Array(rows.length * EMBED_DIMS);
     const meta: CachedChunkMeta[] = new Array(rows.length);
+    const tiers = new Uint8Array(rows.length);
+    const expires = new Float64Array(rows.length);
+    let hasTier3 = false;
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       copyAlignedFloat32(r.embedding, vectors, i * EMBED_DIMS);
+      tiers[i] = r.tier;
+      expires[i] = r.expires_at ?? 0;
+      if (r.tier === 3) hasTier3 = true;
       meta[i] = {
         chunkId: r.chunk_id,
         parentId: r.parent_id,
@@ -667,6 +690,9 @@ export class RagStore {
 
     this.cachedVectors = vectors;
     this.cachedMeta = meta;
+    this.cachedTiers = tiers;
+    this.cachedExpiresAt = expires;
+    this.hasAnyTier3Cached = hasTier3;
     this.cachedDataVersion = version;
   }
 
@@ -694,26 +720,33 @@ export class RagStore {
     let minScore = -Infinity;
 
     const vecs = this.cachedVectors;
-    const meta = this.cachedMeta;
+    const tiers = this.cachedTiers;
+    const expires = this.cachedExpiresAt;
+    const fastPathNoFilter = !this.hasAnyTier3Cached && tierFilter === null;
 
     for (let i = 0; i < count; i++) {
-      const m = meta[i];
-      if (m.expiresAt !== null && m.expiresAt <= nowMs) continue;
-      if (tierFilter !== null && !tierFilter.has(m.tier)) continue;
+      if (!fastPathNoFilter) {
+        const exp = expires[i];
+        if (exp !== 0 && exp <= nowMs) continue;
+        if (tierFilter !== null && !tierFilter.has(tiers[i] as TrustTier)) continue;
+      }
 
       const base = i * EMBED_DIMS;
-      let dot = 0;
+      let s0 = 0;
+      let s1 = 0;
       for (let d = 0; d < EMBED_DIMS; d += 8) {
-        dot +=
+        s0 +=
           qNorm[d] * vecs[base + d] +
           qNorm[d + 1] * vecs[base + d + 1] +
           qNorm[d + 2] * vecs[base + d + 2] +
-          qNorm[d + 3] * vecs[base + d + 3] +
+          qNorm[d + 3] * vecs[base + d + 3];
+        s1 +=
           qNorm[d + 4] * vecs[base + d + 4] +
           qNorm[d + 5] * vecs[base + d + 5] +
           qNorm[d + 6] * vecs[base + d + 6] +
           qNorm[d + 7] * vecs[base + d + 7];
       }
+      const dot = s0 + s1;
 
       if (filled < cap) {
         topIdx[filled] = i;
@@ -741,6 +774,7 @@ export class RagStore {
     }
 
     const winners: VectorSearchHit[] = new Array(filled);
+    const meta = this.cachedMeta;
     for (let k = 0; k < filled; k++) {
       const m = meta[topIdx[k]];
       winners[k] = {
@@ -913,13 +947,16 @@ export class RagStore {
       end_line: number;
       token_count: number;
       content: string;
+      updated_at: number;
+      expires_at: number | null;
     }
 
     const rows = this.db
       .prepare<number[], Row>(
         `SELECT p.parent_id, p.doc_id, d.tier, d.authority_rank, d.canonical_uri,
                 d.source_kind, d.version, p.section_key, p.heading_path,
-                p.start_line, p.end_line, p.token_count, p.content
+                p.start_line, p.end_line, p.token_count, p.content,
+                d.updated_at, d.expires_at
          FROM rag_parents p
          JOIN rag_documents d ON d.doc_id = p.doc_id
          WHERE p.parent_id IN (${placeholders})
@@ -941,7 +978,118 @@ export class RagStore {
       endLine: r.end_line,
       tokenCount: r.token_count,
       content: r.content,
+      updatedAt: r.updated_at,
+      expiresAt: r.expires_at,
     }));
+  }
+
+  /**
+   * Single-SQL-query batch hydration for ContextPacker: fetches parent sections,
+   * document provenance (updated_at / expires_at / title), and any incoming SUPERSEDES edges
+   * in one round-trip while enforcing query-time TTL.
+   */
+  getHydratedParentsForPacking(
+    parentIds: readonly number[],
+    nowMs: number = Date.now()
+  ): HydratedParentRecord[] {
+    this.assertOpen();
+    if (parentIds.length === 0) return [];
+
+    const placeholders = parentIds.map(() => '?').join(', ');
+    interface HydratedRow {
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      source_kind: SourceKind;
+      title: string;
+      version: string;
+      updated_at: number;
+      expires_at: number | null;
+      section_key: string;
+      heading_path: string;
+      start_line: number;
+      end_line: number;
+      token_count: number;
+      content: string;
+      superseded_by_raw: string;
+    }
+
+    let stmt = this.hydratedStmtCache.get(parentIds.length);
+    if (!stmt) {
+      stmt = this.db.prepare<number[], HydratedRow>(
+        `SELECT p.parent_id, p.doc_id, d.tier, d.authority_rank, d.canonical_uri,
+                d.source_kind, d.title, d.version, d.updated_at, d.expires_at,
+                p.section_key, p.heading_path, p.start_line, p.end_line,
+                p.token_count, p.content,
+                COALESCE((
+                  SELECT group_concat(
+                    src_d.doc_id || CHAR(31) || src_d.canonical_uri || CHAR(31) ||
+                    REPLACE(src_d.title, CHAR(30), ' ') || CHAR(31) ||
+                    src_d.tier || CHAR(31) || src_d.authority_rank,
+                    CHAR(30)
+                  )
+                  FROM rag_edges e
+                  JOIN rag_nodes tgt_n ON tgt_n.node_id = e.target_id
+                  JOIN rag_nodes src_n ON src_n.node_id = e.source_id
+                  JOIN rag_documents src_d ON src_d.doc_id = src_n.doc_id
+                  WHERE e.edge_type = 'SUPERSEDES'
+                    AND tgt_n.doc_id = d.doc_id
+                    AND src_d.doc_id != d.doc_id
+                    AND (src_d.expires_at IS NULL OR src_d.expires_at > ?)
+                ), '') AS superseded_by_raw
+         FROM rag_parents p
+         JOIN rag_documents d ON d.doc_id = p.doc_id
+         WHERE p.parent_id IN (${placeholders})
+           AND (d.expires_at IS NULL OR d.expires_at > ?)`
+      );
+      this.hydratedStmtCache.set(parentIds.length, stmt);
+    }
+
+    const rows = stmt.all(nowMs, ...parentIds, nowMs) as HydratedRow[];
+
+    return rows.map((r) => {
+      const superseding = new Map<number, SupersessionEdgeSummary>();
+      if (r.superseded_by_raw) {
+        for (const rec of r.superseded_by_raw.split('\x1e')) {
+          if (!rec) continue;
+          const [docIdStr, byUri, byTitle, tierStr, rankStr] = rec.split('\x1f');
+          const byDocId = Number.parseInt(docIdStr ?? '', 10);
+          const byTier = Number.parseInt(tierStr ?? '1', 10) as TrustTier;
+          const byAuthorityRank = Number.parseInt(rankStr ?? '75', 10);
+          if (!Number.isNaN(byDocId) && byUri && !superseding.has(byDocId)) {
+            superseding.set(byDocId, {
+              byDocId,
+              byUri,
+              byTitle: byTitle ?? byUri,
+              byTier: byTier === 1 || byTier === 2 || byTier === 3 ? byTier : 1,
+              byAuthorityRank: Number.isNaN(byAuthorityRank) ? 75 : byAuthorityRank,
+            });
+          }
+        }
+      }
+
+      return {
+        parentId: r.parent_id,
+        docId: r.doc_id,
+        tier: r.tier,
+        authorityRank: r.authority_rank,
+        canonicalUri: r.canonical_uri,
+        sourceKind: r.source_kind,
+        title: r.title,
+        version: r.version,
+        updatedAt: r.updated_at,
+        expiresAt: r.expires_at,
+        sectionKey: r.section_key,
+        headingPath: r.heading_path,
+        startLine: r.start_line,
+        endLine: r.end_line,
+        tokenCount: r.token_count,
+        content: r.content,
+        supersededBy: Array.from(superseding.values()),
+      };
+    });
   }
 
   /**
@@ -1215,15 +1363,8 @@ export class RagStore {
     return Array.from(docIds);
   }
 
-  /**
-   * Checks whether a term appears anywhere inside anchorDocIds or their 1-hop graph neighbor docs.
-   */
-  checkAnchorNeighborhoodContains(anchorDocIds: readonly number[], term: string): boolean {
-    this.assertOpen();
-    if (anchorDocIds.length === 0) return false;
+  private expandAnchorNeighborhoodDocIds(anchorDocIds: readonly number[]): number[] {
     const expanded = new Set<number>(anchorDocIds);
-
-    // Expand by 2 hops via rag_edges so tool -> service -> helper chains stay connected
     const seedNodes = this.getSeedNodesForResults(anchorDocIds, []);
     if (seedNodes.length > 0) {
       const neighbors = this.getGraphNeighbors(seedNodes, 2);
@@ -1241,11 +1382,51 @@ export class RagStore {
         for (const r of rows) expanded.add(r.doc_id);
       }
     }
+    return Array.from(expanded);
+  }
 
+  /**
+   * Batch-checks terms against the anchor docs' 2-hop neighborhood (expanding graph once).
+   */
+  findMissingTermsInAnchorNeighborhood(
+    anchorDocIds: readonly number[],
+    terms: readonly string[]
+  ): string[] {
+    this.assertOpen();
+    if (anchorDocIds.length === 0 || terms.length === 0) return [];
+
+    const docList = this.expandAnchorNeighborhoodDocIds(anchorDocIds);
+    const phDocs = docList.map(() => '?').join(', ');
+    const stmt = this.db.prepare<[string, ...number[]], { rowid: number }>(
+      `SELECT f.rowid
+       FROM rag_chunks_fts f
+       JOIN rag_chunks c ON c.chunk_id = f.rowid
+       WHERE rag_chunks_fts MATCH ? AND c.doc_id IN (${phDocs})
+       LIMIT 1`
+    );
+
+    const missing: string[] = [];
+    for (const term of terms) {
+      const ftsQuery = this.buildIdentifierFtsQuery(term);
+      if (!ftsQuery || !stmt.get(ftsQuery, ...docList)) {
+        if (!this.hasIndexedNodeLabel(term)) {
+          missing.push(term);
+        }
+      }
+    }
+    return missing;
+  }
+
+  /**
+   * Checks whether a single term appears anywhere inside anchorDocIds or their 2-hop neighbor docs.
+   */
+  checkAnchorNeighborhoodContains(anchorDocIds: readonly number[], term: string): boolean {
+    this.assertOpen();
+    if (anchorDocIds.length === 0) return false;
     const ftsQuery = this.buildIdentifierFtsQuery(term);
     if (!ftsQuery) return false;
 
-    const docList = Array.from(expanded);
+    const docList = this.expandAnchorNeighborhoodDocIds(anchorDocIds);
     const phDocs = docList.map(() => '?').join(', ');
     const hit = this.db
       .prepare<[string, ...number[]], { rowid: number }>(

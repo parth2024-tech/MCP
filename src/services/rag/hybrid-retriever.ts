@@ -198,14 +198,7 @@ export function evaluateConfidenceGate(
       ...ids.codeSymbols,
       ...ids.properNouns,
     ];
-    for (const term of secondaryTerms) {
-      if (
-        !store.checkAnchorNeighborhoodContains(anchorDocIds, term) &&
-        !store.hasIndexedNodeLabel(term)
-      ) {
-        missingInAnchor.push(term);
-      }
-    }
+    missingInAnchor.push(...store.findMissingTermsInAnchorNeighborhood(anchorDocIds, secondaryTerms));
   }
 
   // If explicit internal scope ("in this repo", "ase-mcp-server"), require proper nouns to exist in repo code/ADRs.
@@ -256,14 +249,65 @@ export function evaluateConfidenceGate(
     };
   }
 
-  // 3. Fresh Tier 3 cache hit satisfies freshness queries when non-expired evidence covers the query
-  const hasTier3Evidence = topParents.some((p) => p.parent.tier === 3);
-  if (
-    requiresFreshness &&
+  // 3. Fresh Tier 3 cache hit satisfies freshness queries only when non-expired Tier 3 evidence grounds entities & relevance
+  const tier3Parents = topParents.filter((p) => p.parent.tier === 3);
+  const hasTier3Evidence = tier3Parents.length > 0;
+  const maxTier3Cosine = tier3Parents.reduce((m, p) => Math.max(m, p.denseScore), 0);
+  const maxTier3Bm25 = tier3Parents.reduce((m, p) => Math.max(m, p.bm25Score ?? 0), 0);
+  const tier3CorpusText = tier3Parents
+    .slice(0, 3)
+    .map((p) => `${p.parent.canonicalUri} ${p.parent.headingPath} ${p.parent.content}`)
+    .join('\n')
+    .toLowerCase();
+  let tier3TermHits = 0;
+  for (const t of queryTerms) {
+    if (tier3CorpusText.includes(t)) tier3TermHits++;
+  }
+  const tier3ProseCoverage = queryTerms.length > 0 ? tier3TermHits / queryTerms.length : 0;
+  const tier3Relevant =
     hasTier3Evidence &&
     missingVersions.length === 0 &&
-    (maxCosine >= cfg.minLocalCosine || maxBm25 >= 2.0 || proseCoverage >= 0.45)
-  ) {
+    missingIdentifiers.length === 0 &&
+    entityCoverage >= 1 &&
+    (maxTier3Cosine >= cfg.minLocalCosine || maxTier3Bm25 >= 2.0) &&
+    (tier3ProseCoverage >= 0.45 || maxTier3Cosine >= cfg.externalFreshCosineFloor);
+
+  if (postFallback) {
+    if (
+      topParents.length === 0 ||
+      missingFilePaths.length > 0 ||
+      missingIdentifiers.length > 0 ||
+      missingInAnchor.length > 0 ||
+      missingProperInRepo.length > 0 ||
+      missingVersions.length > 0 ||
+      !tier3Relevant
+    ) {
+      return {
+        decision: 'ABSTAIN',
+        reason:
+          missingFilePaths.length > 0 || missingInAnchor.length > 0 || missingProperInRepo.length > 0
+            ? 'INTERNAL_ENTITY_MISSING'
+            : 'NO_EVIDENCE',
+        topConfidence: maxCosine,
+        entityCoverage,
+        missingInternalEntities: Array.from(
+          new Set([...missingFilePaths, ...missingIdentifiers, ...missingInAnchor, ...missingProperInRepo])
+        ),
+        requiresFreshness: requiresFreshness || hasExternalMarker,
+      };
+    }
+
+    return {
+      decision: 'HIT',
+      reason: 'OK',
+      topConfidence: Math.max(maxCosine, maxTier3Cosine),
+      entityCoverage,
+      missingInternalEntities: [],
+      requiresFreshness: false,
+    };
+  }
+
+  if (requiresFreshness && tier3Relevant) {
     return {
       decision: 'HIT',
       reason: 'OK',
@@ -274,21 +318,11 @@ export function evaluateConfidenceGate(
     };
   }
 
-  // 4. External / freshness misses -> FALLBACK_REQUIRED (or ABSTAIN if already post-fallback)
+  // 4. External / freshness misses -> FALLBACK_REQUIRED
   if (
     requiresFreshness &&
     (maxCosine < cfg.externalFreshCosineFloor || missingVersions.length > 0 || maxBm25 < 4.0)
   ) {
-    if (postFallback) {
-      return {
-        decision: 'ABSTAIN',
-        reason: 'NO_EVIDENCE',
-        topConfidence: maxCosine,
-        entityCoverage,
-        missingInternalEntities: [],
-        requiresFreshness: true,
-      };
-    }
     return {
       decision: 'FALLBACK_REQUIRED',
       reason: 'EXTERNAL_STALE_OR_MISS',
@@ -301,7 +335,7 @@ export function evaluateConfidenceGate(
 
   // 5. Low-confidence floor when no channel has solid evidence
   if (maxCosine < cfg.minLocalCosine && maxBm25 < 2.0 && proseCoverage < 0.35) {
-    const wantsFallback = hasExternalMarker && !postFallback;
+    const wantsFallback = hasExternalMarker;
     return {
       decision: wantsFallback ? 'FALLBACK_REQUIRED' : 'ABSTAIN',
       reason: wantsFallback ? 'EXTERNAL_STALE_OR_MISS' : 'NO_EVIDENCE',
@@ -679,8 +713,14 @@ export class HybridRetriever {
       postFallback: true,
     });
 
+    const guardedGate: ConfidenceGateResult =
+      finalRes.gate.decision === 'FALLBACK_REQUIRED'
+        ? { ...finalRes.gate, decision: 'ABSTAIN', reason: 'NO_EVIDENCE' }
+        : finalRes.gate;
+
     return {
       ...finalRes,
+      gate: guardedGate,
       fallbackTriggered: true,
       fetchedUrls,
       ingestedCount,

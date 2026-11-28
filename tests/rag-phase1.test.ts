@@ -82,7 +82,7 @@ describe('Phase 1 SQLite-Native RAG Store & Chunker', () => {
     expect(mode).toBe('wal');
     expect(fk).toBe(1);
     expect(timeout).toBe(5000);
-    expect(migrations.map((m) => m.version)).toEqual([1, 2]);
+    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3]);
   });
 
   it('enforces DDL trust-isolation CHECK invariants on rag_documents and rag_chunks', () => {

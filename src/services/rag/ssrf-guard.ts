@@ -68,7 +68,8 @@ export function isPrivateOrReservedIpv4(oct: readonly [number, number, number, n
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  if (a >= 224 && a <= 239) return true; // 224.0.0.0/4 multicast
+  if (a >= 240) return true; // 240.0.0.0/4 reserved / broadcast
   return false;
 }
 
@@ -146,7 +147,10 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   }
 
   // NAT64 well-known / local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
-  if (h[0] === 0x0064 && h[1] === 0xff9b) {
+  const isWellKnownNat64 =
+    h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  const isLocalNat64 = h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001;
+  if (isWellKnownNat64 || isLocalNat64 || (h[0] === 0x0064 && h[1] === 0xff9b)) {
     return true;
   }
 
