@@ -87,7 +87,8 @@ if (args.includes('--validate')) {
       const icon = isPassed ? `${c.green}✅${c.reset}` : `${c.red}❌${c.reset}`;
       console.log(`${icon} ${step.step} (exit: ${step.exit_code})`);
       if (!isPassed && step.output) {
-        console.log(`${c.gray}${step.output.slice(0, 500)}${c.reset}`);
+        const out = step.output.length > 2000 ? `...\n${step.output.slice(-2000)}` : step.output;
+        console.log(`${c.gray}${out}${c.reset}`);
       }
     }
     console.log(`\n${result.summary}`);
