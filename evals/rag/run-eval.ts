@@ -158,7 +158,11 @@ function summarize(outcomes: readonly CaseEvalOutcome[]) {
 
 async function main(): Promise<void> {
   const repoRoot = path.resolve(__dirname, '../..');
-  const splitArg = (getArg('--split', 'dev') ?? 'dev') as 'dev' | 'test' | 'all';
+  const splitArgRaw = getArg('--split', 'dev') ?? 'dev';
+  if (splitArgRaw !== 'dev' && splitArgRaw !== 'test' && splitArgRaw !== 'all') {
+    throw new Error(`Invalid --split value "${splitArgRaw}"; expected dev | test | all`);
+  }
+  const splitArg = splitArgRaw;
   const dbPath = path.resolve(repoRoot, getArg('--db', '.cache/rag-tier1.db') ?? '.cache/rag-tier1.db');
   const rebuild = hasFlag('--rebuild');
   const verbose = hasFlag('--verbose');
@@ -329,6 +333,9 @@ async function main(): Promise<void> {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   store.close();
   await reranker.dispose();
+  if (hasFlag('--enforce-gates') && !report.summary.allGatesPassed) {
+    process.exit(1);
+  }
 }
 
 main().catch((err) => {

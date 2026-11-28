@@ -1,4 +1,7 @@
+import path from 'path';
 import type { EmbeddingProvider, ModelPinInfo } from '../../types/rag-providers';
+
+const { getRepoRoot } = require('../../utils/ase-home') as { getRepoRoot: (start?: string) => string };
 
 interface PinnedEmbedderModule {
   loadModelPin(): {
@@ -31,7 +34,9 @@ interface PinnedEmbedderModule {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const pinnedEmbedder = require('../../../evals/routing/pinned-embedder') as PinnedEmbedderModule;
+const pinnedEmbedder = require(
+  path.join(getRepoRoot(), 'evals', 'routing', 'pinned-embedder')
+) as PinnedEmbedderModule;
 
 export async function createPinnedEmbeddingProvider(): Promise<EmbeddingProvider> {
   const { embedder, pin } = await pinnedEmbedder.getPinnedEmbedder();

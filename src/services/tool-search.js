@@ -17,6 +17,7 @@ const TOOL_KEYWORDS = {
     'current step', 'this step', 'just happened', 'now running', 'active step', 'file'
   ],
   query_skills: ["query", "skills", "semantic", "search", "cosine", "similarity", "tf-idf", "rank", "match", "find", "score"],
+  rag_query: ["rag", "hybrid", "retrieve", "retrieval", "codebase", "architecture", "adr", "citations", "grounding", "verify", "abstain", "conflicts"],
   update_project_rules: ["update", "rules", "project", "conventions", "custom", "preferences", "learn", "style", "ase-project", "json"],
   validate_output: ["validate", "output", "lint", "typecheck", "typescript", "tests", "verify", "build", "compile", "check", "errors"],
   claim_task: ["claim", "task", "next", "assign", "work", "queue", "graph"],

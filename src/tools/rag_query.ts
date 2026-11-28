@@ -113,7 +113,7 @@ export default class RagQueryTool extends BaseTool<RagQueryArgs> {
     return this.embedderPromise;
   }
 
-  private getStore(context: ToolContext, dbPath: string): RagStore {
+  private getStore(context: ToolContext, dbPath: string, registerDefault: boolean): RagStore {
     const injected = this.resolveFromContainer<RagStore>(context, 'RagStore');
     if (injected) return injected;
 
@@ -121,6 +121,9 @@ export default class RagQueryTool extends BaseTool<RagQueryArgs> {
     if (!store) {
       store = new RagStore(dbPath);
       this.storePool.set(dbPath, store);
+      if (registerDefault && context.container && !context.container.has('RagStore')) {
+        context.container.register('RagStore', store);
+      }
     }
     return store;
   }
@@ -152,7 +155,7 @@ export default class RagQueryTool extends BaseTool<RagQueryArgs> {
     const maxTokens = args.max_tokens ?? cfg.defaultMaxTokens;
     const allowWebFallback = args.allow_web_fallback ?? cfg.allowWebFallbackByDefault;
 
-    const store = this.getStore(context, dbPath);
+    const store = this.getStore(context, dbPath, !args.db_path);
     const injectedRetriever = this.resolveFromContainer<HybridRetriever>(context, 'HybridRetriever');
 
     const activeRetriever =

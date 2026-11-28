@@ -91,3 +91,21 @@ eval-routing:
 # Record Tier R baseline snapshot (use only on baseline commits)
 eval-routing-baseline:
     node evals/routing/run-eval.js --record-baseline
+
+# Incrementally sync Tier 1 RAG index into $ASE_HOME/rag.db (seeding from .cache/rag-tier1.db if compatible)
+rag-index:
+    npx tsx scripts/rag-index.ts
+
+# Fast delta sync of uncommitted / HEAD~1..HEAD Tier 1 changes into $ASE_HOME/rag.db
+rag-sync-dirty:
+    npx tsx scripts/rag-index.ts --dirty-only
+
+# Run Phase 1-4 RAG regression gate (--enforce-gates) against local Tier 1 index
+rag-eval split="dev":
+    npx tsx evals/rag/run-eval.ts --split {{split}} --db .cache/rag-tier1.db --enforce-gates
+
+# Install optional git post-commit hook to keep $ASE_HOME/rag.db synced behind HEAD
+install-rag-hook:
+    @printf '#!/bin/sh\nif [ -f "${ASE_HOME:-$HOME/.local/state/ase}/rag.db" ]; then npx tsx scripts/rag-index.ts --dirty-only --quiet || true; fi\n' > .git/hooks/post-commit
+    @chmod +x .git/hooks/post-commit
+    @echo "Installed .git/hooks/post-commit for incremental RAG sync"

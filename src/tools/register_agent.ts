@@ -9,8 +9,8 @@ import { BaseTool, ToolContext } from '../core/BaseTool';
 const DEFAULT_ROLE_CAPABILITIES: Record<string, string[]> = {
   admin:     ['*'],
   developer: [
-    // Skill operations
-    'query_skills', 'query_skills_ranked', 'load_skill', 'get_project_prompt',
+    // Skill & RAG operations
+    'query_skills', 'query_skills_ranked', 'rag_query', 'load_skill', 'get_project_prompt',
     'search_tools', 'upgrade_skill_pin',
     // Loop engineering
     'run_goal_loop', 'run_task_loop', 'validate_output', 'get_validation_result',
@@ -33,12 +33,12 @@ const DEFAULT_ROLE_CAPABILITIES: Record<string, string[]> = {
     'fast_jev_compact',
   ],
   reviewer:  [
-    'query_skills', 'query_skills_ranked', 'get_project_prompt',
+    'query_skills', 'query_skills_ranked', 'rag_query', 'get_project_prompt',
     'search_tools', 'get_metrics', 'read_native_transcript', 'get_health',
   ],
   audit:     [
     'get_project_prompt', 'search_tools', 'get_metrics',
-    'read_native_transcript', 'query_skills', 'get_health',
+    'read_native_transcript', 'query_skills', 'rag_query', 'get_health',
     'read_memory', 'write_memory',
   ],
 };

@@ -176,7 +176,7 @@ const server = new Server(
 );
 
 const serverRoot = __dirname.endsWith('dist') ? path.join(__dirname, '..') : __dirname;
-const toolsDir = path.join(serverRoot, 'src', 'tools');
+const toolsDir = path.join(__dirname, 'src', 'tools');
 registry.loadToolsFromDirectory(toolsDir, deps);
 
 // ─── Startup Health Snapshot ─────────────────────────────────────────────────
@@ -403,6 +403,16 @@ async function gracefulShutdown(signal: string) {
     if (dlq && typeof dlq.close === 'function') {
       logger.info('Shutdown', 'Closing Dead Letter Queue database...');
       dlq.close();
+    }
+  } catch (_) {}
+
+  try {
+    if (container.has('RagStore')) {
+      const ragStore = container.resolve<any>('RagStore');
+      if (ragStore && typeof ragStore.close === 'function') {
+        logger.info('Shutdown', 'Closing RAG SQLite database...');
+        ragStore.close();
+      }
     }
   } catch (_) {}
 

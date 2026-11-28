@@ -159,7 +159,7 @@ const server = new index_js_1.Server({ name: 'ase-mcp-server', version: '4.2.0-m
     }
 });
 const serverRoot = __dirname.endsWith('dist') ? path_1.default.join(__dirname, '..') : __dirname;
-const toolsDir = path_1.default.join(serverRoot, 'src', 'tools');
+const toolsDir = path_1.default.join(__dirname, 'src', 'tools');
 registry.loadToolsFromDirectory(toolsDir, deps);
 // ─── Startup Health Snapshot ─────────────────────────────────────────────────
 setTimeout(() => {
@@ -369,6 +369,16 @@ async function gracefulShutdown(signal) {
         if (dlq && typeof dlq.close === 'function') {
             logger.info('Shutdown', 'Closing Dead Letter Queue database...');
             dlq.close();
+        }
+    }
+    catch (_) { }
+    try {
+        if (container.has('RagStore')) {
+            const ragStore = container.resolve('RagStore');
+            if (ragStore && typeof ragStore.close === 'function') {
+                logger.info('Shutdown', 'Closing RAG SQLite database...');
+                ragStore.close();
+            }
         }
     }
     catch (_) { }

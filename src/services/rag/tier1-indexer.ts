@@ -204,6 +204,48 @@ export class Tier1Indexer {
     return this.indexFileInternal(posixRel, new Set(files));
   }
 
+  /**
+   * Fast incremental sync for a caller-supplied list of modified/added/deleted Tier 1 paths.
+   * Tombstones deleted paths cleanly via fs read failure in indexFileInternal.
+   */
+  async syncFiles(relPaths: readonly string[]): Promise<Tier1IndexSummary> {
+    const start = Date.now();
+    this.store.verifyOrInitModelMeta(this.embedder.pin);
+    const files = await this.discoverFiles();
+    const knownFiles = new Set(files);
+
+    const uniqueTargets = Array.from(new Set(relPaths.map((p) => toPosixRelPath(p))));
+    let indexedFiles = 0;
+    let skippedUnchanged = 0;
+    let totalChunksWritten = 0;
+    let tombstonedFiles = 0;
+
+    for (const posixRel of uniqueTargets) {
+      if (!knownFiles.has(posixRel)) {
+        if (this.store.deleteDocument(1, posixRel)) {
+          tombstonedFiles++;
+        }
+        continue;
+      }
+      const res = await this.indexFileInternal(posixRel, knownFiles);
+      if (res.skipped) {
+        skippedUnchanged++;
+      } else {
+        indexedFiles++;
+        totalChunksWritten += res.chunkCount;
+      }
+    }
+
+    return {
+      scannedFiles: uniqueTargets.length,
+      indexedFiles,
+      skippedUnchanged,
+      tombstonedFiles,
+      totalChunksWritten,
+      durationMs: Date.now() - start,
+    };
+  }
+
   private async indexFileInternal(
     posixRel: string,
     knownFiles: ReadonlySet<string>

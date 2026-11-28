@@ -1,0 +1,100 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Tier3CacheIngestor = void 0;
+const chunker_1 = require("./chunker");
+class Tier3CacheIngestor {
+    store;
+    embedder;
+    authorityRank;
+    maxSimhashDistance;
+    maxTier3Docs;
+    constructor(store, embedder, options = {}) {
+        const rank = options.authorityRank ?? 20;
+        if (rank < 1 || rank > 30) {
+            throw new Error(`Tier 3 authorityRank must stay in [1, 30]; got ${rank}`);
+        }
+        this.store = store;
+        this.embedder = embedder;
+        this.authorityRank = rank;
+        this.maxSimhashDistance = options.maxSimhashDistance ?? 3;
+        this.maxTier3Docs = options.maxTier3Docs ?? 500;
+    }
+    async ingestPage(page, nowMs = Date.now()) {
+        if (page.markdown.trim().length < 20) {
+            return { status: 'rejected_empty', chunkCount: 0, purgedExpired: 0, evictedForCap: 0 };
+        }
+        this.store.verifyOrInitModelMeta(this.embedder.pin);
+        // 1. O(1) unchanged URL+hash skip
+        const existingHash = this.store.getDocumentHash(3, page.canonicalUrl);
+        if (existingHash === page.contentHash) {
+            return { status: 'skipped_unchanged', chunkCount: 0, purgedExpired: 0, evictedForCap: 0 };
+        }
+        // 2. SimHash near-duplicate rejection across active non-expired Tier 3 docs (Hamming <= 3)
+        const dup = this.store.hasNearDuplicateTier3(page.simhash64, this.maxSimhashDistance, nowMs);
+        if (dup.duplicate && dup.matchedUri !== page.canonicalUrl) {
+            return {
+                status: 'rejected_duplicate',
+                chunkCount: 0,
+                duplicateOf: dup.matchedUri,
+                simhashDistance: dup.distance,
+                purgedExpired: 0,
+                evictedForCap: 0,
+            };
+        }
+        // 3. WordPiece-bounded parent-child Markdown chunking (isolated from Tier 1/2 graph edges)
+        const countTokens = (t) => this.embedder.countWordPieces(t);
+        const chunked = (0, chunker_1.chunkMarkdownFile)(page.canonicalUrl, page.markdown, {
+            tier: 3,
+            sourceKind: 'web',
+            version: 'live',
+            countTokens,
+        });
+        const embeddedParents = [];
+        for (const parent of chunked.parents) {
+            const embeddedChildren = [];
+            for (const child of parent.children) {
+                const vec = await this.embedder.embed(child.indexedText);
+                embeddedChildren.push({
+                    ...child,
+                    embedding: vec,
+                });
+            }
+            embeddedParents.push({
+                sectionKey: parent.sectionKey,
+                headingPath: parent.headingPath,
+                startLine: parent.startLine,
+                endLine: parent.endLine,
+                tokenCount: parent.tokenCount,
+                content: parent.content,
+                children: embeddedChildren,
+            });
+        }
+        const ttlMs = Math.max(60_000, page.ttlSeconds * 1000);
+        const expiresAt = page.fetchedAt + ttlMs;
+        const doc = {
+            tier: 3,
+            authorityRank: this.authorityRank,
+            canonicalUri: page.canonicalUrl,
+            sourceKind: 'web',
+            title: page.title || chunked.title,
+            version: 'live',
+            contentHash: page.contentHash,
+            simhash64: page.simhash64,
+            updatedAt: nowMs,
+            expiresAt,
+            parents: embeddedParents,
+            nodes: chunked.nodes,
+            edges: chunked.edges,
+        };
+        const upserted = this.store.upsertDocument(doc);
+        const sweep = this.store.enforceTier3Cap(this.maxTier3Docs, nowMs);
+        return {
+            status: upserted.skipped ? 'skipped_unchanged' : 'ingested',
+            docId: upserted.docId,
+            chunkCount: upserted.chunkCount,
+            purgedExpired: sweep.expiredPurged,
+            evictedForCap: sweep.evictedForCap,
+        };
+    }
+}
+exports.Tier3CacheIngestor = Tier3CacheIngestor;

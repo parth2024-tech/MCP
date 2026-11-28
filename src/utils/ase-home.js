@@ -2,6 +2,7 @@
  * Shared ASE path & state-directory resolver.
  * Precedence: ASE_HOME -> $XDG_STATE_HOME/ase -> ~/.local/state/ase
  */
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
@@ -20,6 +21,15 @@ function getAseLogsDir() {
 }
 
 function getRepoRoot(startDir = __dirname) {
+  let cur = path.resolve(startDir);
+  for (let i = 0; i < 8; i++) {
+    if (fs.existsSync(path.join(cur, 'package.json'))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
   return path.resolve(startDir, '../..');
 }
 

@@ -4,6 +4,7 @@
   "description": "",
   "main": "ase-mcp-server.ts",
   "scripts": {
+    "build": "tsc",
     "start": "tsx ase-mcp-server.ts",
     "dev": "NODE_ENV=development tsx ase-mcp-server.ts",
     "test": "vitest run",

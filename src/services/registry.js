@@ -17,7 +17,7 @@ class ToolRegistry {
 
     const files = fs.readdirSync(dirPath);
     for (const file of files) {
-      if (file.endsWith('.js') || file.endsWith('.ts')) {
+      if ((file.endsWith('.js') || file.endsWith('.ts')) && !file.endsWith('.d.ts')) {
         let toolModule = require(path.join(dirPath, file));
         
         // Handle ES6 default exports
