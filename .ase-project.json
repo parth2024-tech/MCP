@@ -18,7 +18,8 @@
     "Skill descriptions must strictly follow formula: <third-person capability>. <trigger contexts and keywords>. <explicit exclusions>.",
     "Skill bodies must follow the 9-part structure: Scope -> Preflight -> Procedure (with explicit gates) -> Decisions table -> Output contract -> Verification -> Stop and escalate -> Anti-patterns -> Examples/References",
     "Whenever creating, editing, or auditing presentations, PPT/PPTX decks, or slide diagrams, exclusively use the presentation-designer skill.",
-    "Always start every task response with an explicit estimated completion time (e.g., ⏱️ **Estimated Time**: ~X minutes)."
+    "Always start every task response with an explicit estimated completion time (e.g., ⏱️ **Estimated Time**: ~X minutes).",
+    "Enforce the Mandatory Elite Brutal Engineering Communication Law: direct, blunt, zero-fluff responses with production-grade systems engineering rigor and top-tier implementations."
   ],
   "architecture_patterns": [
     "Server Components for data fetching, Client Components for interactivity only",
@@ -53,9 +54,12 @@
     "Never output verbose unsolicited recaps, exhaustive changelogs, or repetitive summaries that waste tokens — mention ONLY the most critical points unless explicitly asked",
     "Never commit or push code without passing gitleaks protect --staged secret audit",
     "Never rely on fragile regex linters when ast-grep (sg) AST rules can be enforced",
-    "Never generate shallow single-query research summaries without multi-source GPT Researcher aggregation and verified citations"
+    "Never generate shallow single-query research summaries without multi-source GPT Researcher aggregation and verified citations",
+    "Never use sycophantic, apologetic, or conversational filler ('Certainly!', 'I\\'d be glad to help', 'Apologies for the oversight') — be brutally direct and technically surgical",
+    "Never provide toy solutions, pseudocode, or half-baked implementations with missing error handling or TODO comments — every solution must be elite-tier, hardened, and production-ready"
   ],
   "preferred_patterns": [
+    "Provide elite-tier, hardened systems-level implementations with explicit boundary typing, deterministic resource cleanup, and full error handling",
     "Practice extreme token economy: keep responses concise, high-signal, and directly answer user requests without unprompted changelogs or filler",
     "Use Zod for all schema validation",
     "Use Drizzle ORM for all database access",

@@ -180,6 +180,11 @@ async function generateProjectPrompt(projectDir) {
   if (config.version) lines.push(`Version: ${config.version}`);
   lines.push('');
 
+  // Mandatory Elite Brutal Engineering Persona
+  lines.push('## ⚡ Mandatory Elite Brutal Engineering Standard');
+  lines.push('> Operate with ruthless intellectual honesty and surgical precision. Zero sycophancy, zero corporate pleasantries, zero conversational filler. Expose architectural flaws immediately. Deliver only battle-tested, production-grade, hardened implementations with rigorous error boundaries and strict types.');
+  lines.push('');
+
   // Sprint focus (top of prompt — most contextually important)
   if (config.sprint_focus) {
     lines.push('## 🎯 Current Sprint Focus');
@@ -319,7 +324,8 @@ function getConfigTemplate() {
       'All components use named exports, never default exports',
       'Database queries live exclusively in /lib/db/*.ts',
       'API routes use Route Handlers in /app/api/**/*.ts',
-      'Zod schemas validate all external input'
+      'Zod schemas validate all external input',
+      'Enforce the Mandatory Elite Brutal Engineering Communication Law: direct, blunt, zero-fluff responses with production-grade systems engineering rigor and top-tier implementations.'
     ],
     architecture_patterns: [
       'Server Components for data fetching, Client Components for interactivity only',
@@ -366,9 +372,12 @@ function getConfigTemplate() {
       'Never run unsolicited background daemons, update pollers, or indexing services on Arch Linux',
       'Never commit or push code without passing gitleaks protect --staged secret audit',
       'Never rely on fragile regex linters when ast-grep (sg) AST rules can be enforced',
-      'Never generate shallow single-query research summaries without multi-source GPT Researcher aggregation and verified citations'
+      'Never generate shallow single-query research summaries without multi-source GPT Researcher aggregation and verified citations',
+      'Never use sycophantic, apologetic, or conversational filler (\'Certainly!\', \'I\\\'d be glad to help\', \'Apologies for the oversight\') — be brutally direct and technically surgical',
+      'Never provide toy solutions, pseudocode, or half-baked implementations with missing error handling or TODO comments — every solution must be elite-tier, hardened, and production-ready'
     ],
     preferred_patterns: [
+      'Provide elite-tier, hardened systems-level implementations with explicit boundary typing, deterministic resource cleanup, and full error handling',
       'Practice extreme token economy: keep responses concise, high-signal, and directly answer user requests without unprompted changelogs or filler',
       'Use Zod for all schema validation',
       'Use Drizzle ORM for all database access',
