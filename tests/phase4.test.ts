@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
+import os from 'os';
 
 const OrchestrationDB = require('../src/services/orchestration-db');
 const SessionState = require('../src/services/session-state');
@@ -292,12 +293,9 @@ describe('ASE MCP Server Phase 4 Upgrades', () => {
       const dev = await executeTool('register_agent', { role: 'dev', capabilities: ['*'] });
       const token = dev.agent_token;
 
-      // Write a dummy .ase-project.json in current directory for tests
-      const testConfigPath = path.join(process.cwd(), '.ase-project.json');
-      let originalConfigContent = '';
-      try {
-        originalConfigContent = await fs.readFile(testConfigPath, 'utf8');
-      } catch (e) {}
+      // Write a dummy .ase-project.json in isolated temp directory to prevent parallel test clobbering
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ase-phase4-rules-'));
+      const testConfigPath = path.join(tmpDir, '.ase-project.json');
 
       await fs.writeFile(testConfigPath, JSON.stringify({
         name: "TestProject",
@@ -315,6 +313,7 @@ describe('ASE MCP Server Phase 4 Upgrades', () => {
           content: 'Rule 2',
           draft_mode: false,
           dry_run: true,
+          project_dir: tmpDir,
           agent_token: token
         });
 
@@ -326,11 +325,7 @@ describe('ASE MCP Server Phase 4 Upgrades', () => {
         expect(diskContent.conventions).not.toContain('Rule 2');
 
       } finally {
-        if (originalConfigContent) {
-          await fs.writeFile(testConfigPath, originalConfigContent, 'utf8');
-        } else {
-          try { await fs.unlink(testConfigPath); } catch (e) {}
-        }
+        await fs.rm(tmpDir, { recursive: true, force: true });
       }
     });
   });

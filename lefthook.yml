@@ -18,3 +18,9 @@ pre-push:
       run: gitleaks protect --staged
     validate:
       run: node tools/bin/ase-init --validate
+
+post-commit:
+  commands:
+    rag-sync:
+      run: if [ -f "${ASE_HOME:-$HOME/.local/state/ase}/rag.db" ]; then npx tsx scripts/rag-index.ts --dirty-only --quiet || true; fi
+

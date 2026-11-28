@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import path from 'path';
 import fs from 'fs/promises';
+import os from 'os';
 import { Container } from '../src/core/Container';
 import { createToolCallHandler } from '../src/server/handlers';
 import { updateProjectRules } from '../src/services/rule-updater';
@@ -60,11 +61,8 @@ describe('Security, Auth Pipeline, and Reaper Hardening Fixes', () => {
 
   // ── 3. Draft-Mode Lockdown on never_do ────────────────────────────────────────
   it('updateProjectRules forces draftMode on never_do deletion and modifications', async () => {
-    const testConfigPath = path.join(process.cwd(), '.ase-project.json');
-    let originalConfig = '';
-    try {
-      originalConfig = await fs.readFile(testConfigPath, 'utf8');
-    } catch (_) {}
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ase-test-sec-'));
+    const testConfigPath = path.join(tmpDir, '.ase-project.json');
 
     const dummyConfig = {
       name: 'TestSecurityProject',
@@ -73,8 +71,7 @@ describe('Security, Auth Pipeline, and Reaper Hardening Fixes', () => {
     };
     await fs.writeFile(testConfigPath, JSON.stringify(dummyConfig, null, 2), 'utf8');
 
-    const proposalsPath = path.join(process.cwd(), 'rule_proposals.jsonl');
-    try { await fs.unlink(proposalsPath); } catch (_) {}
+    const proposalsPath = path.join(tmpDir, 'rule_proposals.jsonl');
 
     try {
       // Attempt to REMOVE never_do with draft_mode: false (unilateral AI override attempt)
@@ -82,7 +79,7 @@ describe('Security, Auth Pipeline, and Reaper Hardening Fixes', () => {
         'never_do',
         'remove',
         'Never deploy to production on Friday',
-        process.cwd(),
+        tmpDir,
         false, // draft_mode explicitly false
         false  // dry_run false
       );
@@ -100,10 +97,7 @@ describe('Security, Auth Pipeline, and Reaper Hardening Fixes', () => {
       expect(proposalContent).toContain('"ruleType":"never_do"');
       expect(proposalContent).toContain('"action":"remove"');
     } finally {
-      if (originalConfig) {
-        await fs.writeFile(testConfigPath, originalConfig, 'utf8');
-      }
-      try { await fs.unlink(proposalsPath); } catch (_) {}
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 

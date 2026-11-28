@@ -104,8 +104,7 @@ rag-sync-dirty:
 rag-eval split="dev":
     npx tsx evals/rag/run-eval.ts --split {{split}} --db .cache/rag-tier1.db --enforce-gates
 
-# Install optional git post-commit hook to keep $ASE_HOME/rag.db synced behind HEAD
+# Install git hooks via lefthook (including post-commit rag-sync to keep $ASE_HOME/rag.db synced)
 install-rag-hook:
-    @printf '#!/bin/sh\nif [ -f "${ASE_HOME:-$HOME/.local/state/ase}/rag.db" ]; then npx tsx scripts/rag-index.ts --dirty-only --quiet || true; fi\n' > .git/hooks/post-commit
-    @chmod +x .git/hooks/post-commit
-    @echo "Installed .git/hooks/post-commit for incremental RAG sync"
+    @lefthook install
+    @echo "Installed lefthook git hooks (including post-commit rag-sync)"
