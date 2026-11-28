@@ -1,312 +1,440 @@
 /**
- * ASE Project System Prompt Generator v2
+ * ASE Project System Prompt Generator v3
  *
- * Reads .ase-project.json from the project root (with upward directory walk)
- * and generates a structured system prompt that the AI sees before any skill.
+ * Finds .ase-project.json (bounded upward walk), validates it against a
+ * declarative recursive schema, sanitizes every value, and renders a
+ * deterministic markdown system prompt.
  *
- * v2 improvements:
- *   - Strict schema validation with typed fields and clear error messages
- *   - Extended schema: sprint_focus, file_structure, testing_strategy, deployment
- *   - Validation report alongside the prompt so the user knows if their config is broken
- *   - Token accounting so the caller knows the prompt cost
+ * Requires Node >= 16.9 (Object.hasOwn).
+ *
+ * Result contract (backward compatible: failures still carry `error`):
+ *   success: { ok: true,  config_path, project_name, prompt,
+ *              prompt_token_estimate, validation, warnings }
+ *   failure: { ok: false, code, error, [validation], [hint], [template] }
+ *   codes:   NOT_FOUND | FILE_TOO_LARGE | READ_FAILED | INVALID_JSON |
+ *            INVALID_SCHEMA | INTERNAL
  */
+
+'use strict';
 
 const fs = require('fs').promises;
 const path = require('path');
 const { getRepoRoot } = require('../utils/ase-home');
+const { logger } = require('../utils/logger');
 
 const PROJECT_CONFIG_FILE = '.ase-project.json';
+const REPORT_TOOL = 'get_skill_session_report';
+
+const LIMITS = Object.freeze({
+  maxFileBytes: 256 * 1024,
+  maxItems: 100,
+  maxItemChars: 500,
+  maxDescriptionChars: 2000,
+  defaultPromptTokens: 4000,
+});
+
+const SEMVER = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/;
 
 // ─────────────────────────────────────────────────────────────
-// Schema definition — every field, its type, and whether it's required
+// Schema (recursive; nested objects and array items are validated)
 // ─────────────────────────────────────────────────────────────
+const S  = (description = '', o = {}) => ({ type: 'string', description, ...o });
+const SC = (description = '', o = {}) => ({ type: 'scalar', description, ...o }); // string | number
+const B  = (description = '', o = {}) => ({ type: 'boolean', description, ...o });
+const A  = (items, description = '', o = {}) => ({ type: 'array', items, description, ...o });
+const O  = (shape, description = '', o = {}) => ({ type: 'object', shape, description, ...o });
+const D  = (values, description = '', o = {}) => ({ type: 'object', values, description, ...o }); // free-key map
+
 const SCHEMA = {
-  name:                  { type: 'string',   required: true,  description: 'Project name (e.g. "my-saas-app")' },
-  version:               { type: 'string',   required: false, description: 'Semantic version (e.g. "1.2.0")' },
-  description:           { type: 'string',   required: true,  description: 'One-paragraph project description' },
-  tech_stack:            { type: 'array',    required: true,  description: 'Array of strings — each technology and its version' },
-  conventions:           { type: 'array',    required: true,  description: 'Array of coding convention strings' },
-  architecture_patterns: { type: 'array',    required: false, description: 'Array of architecture pattern strings in use' },
-  file_structure:        { type: 'object',   required: false, description: 'Map of directory → purpose (e.g. {"src/lib": "shared utilities"})' },
-  testing_strategy:      { type: 'object',   required: false, description: 'Testing config: {framework, coverage_target, patterns}' },
-  deployment:            { type: 'object',   required: false, description: 'Deployment config: {platform, branch_strategy, environments}' },
-  sprint_focus:          { type: 'string',   required: false, description: 'Current sprint goal — guides the AI to prioritize relevant work' },
-  sprint_skills:         { type: 'array',    required: false, description: 'Array of Agent Skills Pack skills relevant to the current sprint' },
-  never_do:              { type: 'array',    required: true,  description: 'Array of hard constraint strings — the AI must NEVER violate these' },
-  preferred_patterns:    { type: 'array',    required: false, description: 'Array of preferred pattern strings — the AI should PREFER these' },
-  agent_skills:          { type: 'object',   required: false, description: 'Agent Skills Pack configuration and reporting preferences' }
+  name:                  S('Project name (e.g. "my-saas-app")', { required: true, maxChars: 100 }),
+  version:               S('Semantic version (e.g. "1.2.0")', { warnPattern: SEMVER, warnMessage: 'is not a semantic version (e.g. "1.2.0")' }),
+  description:           S('One-paragraph project description', { required: true, maxChars: LIMITS.maxDescriptionChars }),
+  tech_stack:            A(S(), 'Each technology and its version', { required: true }),
+  conventions:           A(S(), 'Coding convention strings', { required: true }),
+  architecture_patterns: A(S(), 'Architecture patterns in use'),
+  file_structure:        D(S(), 'Map of directory -> purpose'),
+  testing_strategy:      O({ framework: S(), coverage_target: SC(), patterns: A(S()) }, '{framework, coverage_target, patterns}'),
+  deployment:            O({ platform: S(), branch_strategy: S(), environments: A(S()) }, '{platform, branch_strategy, environments}'),
+  sprint_focus:          S('Current sprint goal', { maxChars: LIMITS.maxItemChars }),
+  sprint_skills:         A(S(), 'Skills relevant to the current sprint'),
+  never_do:              A(S(), 'Hard constraints the AI must never violate', { required: true }),
+  preferred_patterns:    A(S(), 'Patterns the AI should prefer'),
+  agent_skills:          O({
+    directory: S(),
+    default_skills: A(S()),
+    mandatory_skills: D(S(), 'Map of work area -> skill name'),
+    session_reporting_preference: B(),
+  }, 'Agent Skills Pack configuration'),
 };
 
 // ─────────────────────────────────────────────────────────────
-// Schema validation
+// Errors
 // ─────────────────────────────────────────────────────────────
+class ConfigError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.code = code;
+    this.extra = extra;
+  }
+  toResult() {
+    return { ok: false, code: this.code, error: this.message, ...this.extra };
+  }
+}
 
-/**
- * Validates a parsed config object against the schema.
- * Returns { valid: boolean, errors: string[], warnings: string[] }
- */
-function validateConfig(config) {
-  const errors = [];
-  const warnings = [];
+// ─────────────────────────────────────────────────────────────
+// Validation
+// ─────────────────────────────────────────────────────────────
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const kind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
 
-  for (const [field, rule] of Object.entries(SCHEMA)) {
-    const value = config[field];
+function levenshtein(a, b) {
+  const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
 
-    if (rule.required && (value === undefined || value === null || value === '')) {
-      errors.push(`Missing required field "${field}": ${rule.description}`);
+function closest(key, candidates) {
+  let best = null;
+  let bestDistance = 3; // suggest only within edit distance 2
+  for (const c of candidates) {
+    const d = levenshtein(key.toLowerCase(), c.toLowerCase());
+    if (d < bestDistance) { best = c; bestDistance = d; }
+  }
+  return best;
+}
+
+function warnUnknownKeys(obj, shape, at, warnings) {
+  const valid = Object.keys(shape);
+  for (const key of Object.keys(obj)) {
+    if (key.startsWith('_')) continue; // _meta / _comment fields are intentionally ignored
+    if (Object.hasOwn(shape, key)) continue;
+    const guess = closest(key, valid);
+    const where = at ? `${at}.${key}` : key;
+    warnings.push(
+      `Unrecognized field "${where}"` +
+      (guess ? ` — did you mean "${at ? `${at}.` : ''}${guess}"?` : ` (valid: ${valid.join(', ')})`)
+    );
+  }
+}
+
+function checkFields(obj, shape, at, issues) {
+  for (const [field, rule] of Object.entries(shape)) {
+    const where = at ? `${at}.${field}` : field;
+    const value = Object.hasOwn(obj, field) ? obj[field] : undefined;
+    if (value === undefined || value === null) {
+      if (rule.required) {
+        issues.errors.push(`Missing required field "${where}"${rule.description ? `: ${rule.description}` : ''}`);
+      }
       continue;
     }
-
-    if (value === undefined || value === null) continue;
-
-    // Type check
-    if (rule.type === 'string' && typeof value !== 'string') {
-      errors.push(`"${field}" must be a string, got ${typeof value}`);
-    }
-    if (rule.type === 'array' && !Array.isArray(value)) {
-      errors.push(`"${field}" must be an array, got ${typeof value}`);
-    } else if (rule.type === 'array' && Array.isArray(value) && value.length === 0) {
-      warnings.push(`"${field}" is an empty array — consider populating it`);
-    }
-    if (rule.type === 'object' && (typeof value !== 'object' || Array.isArray(value))) {
-      errors.push(`"${field}" must be an object, got ${Array.isArray(value) ? 'array' : typeof value}`);
-    }
+    check(value, rule, where, issues);
   }
-
-  // Warn about unrecognized fields (possible typos)
-  for (const key of Object.keys(config)) {
-    if (key.startsWith('_')) continue; // _meta fields are intentionally ignored
-    if (!SCHEMA[key]) {
-      warnings.push(`Unrecognized field "${key}" — check for typos (valid fields: ${Object.keys(SCHEMA).join(', ')})`);
-    }
-  }
-
-  return {
-    valid: errors.length === 0,
-    errors,
-    warnings
-  };
 }
 
-// ─────────────────────────────────────────────────────────────
-// Directory walker — find .ase-project.json
-// ─────────────────────────────────────────────────────────────
+function check(value, rule, at, issues) {
+  const { errors, warnings } = issues;
 
-async function findProjectConfig(startDir) {
-  let dir = startDir || process.cwd();
-  const root = path.parse(dir).root;
-
-  // S-3: Directory containment
-  const envAllowed = process.env.ASE_ALLOWED_DIRS ? process.env.ASE_ALLOWED_DIRS.split(',') : [];
-  const allowedRoots = envAllowed.map(d => path.resolve(d.trim()));
-
-  while (dir !== root) {
-    if (allowedRoots.length > 0) {
-      const isAllowed = allowedRoots.some(r => dir === r || dir.startsWith(r + path.sep));
-      if (!isAllowed) break; // Prevent walking above configured roots
+  switch (rule.type) {
+    case 'string': {
+      if (typeof value !== 'string') { errors.push(`"${at}" must be a string, got ${kind(value)}`); return; }
+      if (!value.trim()) { (rule.required ? errors : warnings).push(`"${at}" is empty`); return; }
+      const max = rule.maxChars ?? LIMITS.maxItemChars;
+      if (value.length > max) errors.push(`"${at}" is ${value.length} chars (max ${max})`);
+      if (rule.warnPattern && !rule.warnPattern.test(value)) warnings.push(`"${at}" ${rule.warnMessage}`);
+      return;
     }
-
-    const candidate = path.join(dir, PROJECT_CONFIG_FILE);
-    try {
-      await fs.access(candidate);
-      return candidate;
-    } catch (err) {
-      if (err.code !== 'ENOENT') {
-        require('../utils/logger').logger.warn('PromptGenerator', `Access check failed for ${candidate}: ${err.message}`);
+    case 'scalar':
+      if (typeof value !== 'string' && typeof value !== 'number') {
+        errors.push(`"${at}" must be a string or number, got ${kind(value)}`);
       }
+      return;
+    case 'boolean':
+      if (typeof value !== 'boolean') errors.push(`"${at}" must be true or false, got ${kind(value)}`);
+      return;
+    case 'array': {
+      if (!Array.isArray(value)) { errors.push(`"${at}" must be an array, got ${kind(value)}`); return; }
+      if (value.length === 0) {
+        if (rule.minItems && value.length < rule.minItems) {
+          errors.push(`"${at}" must have at least ${rule.minItems} item${rule.minItems === 1 ? '' : 's'}`);
+        } else {
+          warnings.push(`"${at}" is an empty array — consider populating it`);
+        }
+        return;
+      }
+      if (value.length > LIMITS.maxItems) { errors.push(`"${at}" has ${value.length} items (max ${LIMITS.maxItems})`); return; }
+      if (rule.items) {
+        value.forEach((item, i) => check(item, rule.items, `${at}[${i}]`, issues));
+      }
+      return;
     }
-    dir = path.dirname(dir);
+    case 'object': {
+      if (!isPlainObject(value)) { errors.push(`"${at}" must be an object, got ${kind(value)}`); return; }
+      if (rule.shape) {
+        checkFields(value, rule.shape, at, issues);
+        warnUnknownKeys(value, rule.shape, at, warnings);
+      } else if (rule.values) {
+        const entries = Object.entries(value);
+        if (entries.length > LIMITS.maxItems) { errors.push(`"${at}" has ${entries.length} entries (max ${LIMITS.maxItems})`); return; }
+        for (const [k, v] of entries) check(v, rule.values, `${at}.${k}`, issues);
+      }
+      return;
+    }
+    default:
+      errors.push(`Internal: unknown schema type "${rule.type}" at "${at}"`);
   }
-  return null;
+}
+
+/** @returns {{ valid: boolean, errors: string[], warnings: string[] }} */
+function validateConfig(config) {
+  const issues = { errors: [], warnings: [] };
+  if (!isPlainObject(config)) {
+    issues.errors.push(`Config root must be a JSON object, got ${kind(config)}`);
+  } else {
+    checkFields(config, SCHEMA, '', issues);
+    warnUnknownKeys(config, SCHEMA, '', issues.warnings);
+  }
+  return { valid: issues.errors.length === 0, ...issues };
 }
 
 // ─────────────────────────────────────────────────────────────
-// Prompt generation — structured markdown output
+// Config discovery (bounded, symlink-safe, includes filesystem root)
 // ─────────────────────────────────────────────────────────────
+async function statOrNull(p) {
+  try {
+    return await fs.stat(p);
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      logger.warn('PromptGenerator', `Access check failed for ${p}: ${err.message}`);
+    }
+    return null;
+  }
+}
+
+async function safeRealpath(p) {
+  try { return await fs.realpath(p); } catch { return p; }
+}
+
+function isWithin(root, target) {
+  const rel = path.relative(root, target);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+async function loadAllowedRoots() {
+  const entries = (process.env.ASE_ALLOWED_DIRS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return Promise.all(entries.map((e) => safeRealpath(path.resolve(e))));
+}
 
 /**
- * Generates a structured system prompt from the project config.
- *
- * @param {string} projectDir - Project root directory
- * @returns {{
- *   config_path: string,
- *   project_name: string,
- *   prompt: string,
- *   prompt_token_estimate: number,
- *   validation: { valid, errors, warnings }
- * } | { error: string, template: object }}
+ * Walks upward from startDir. Stops at: a repo root (.git), the filesystem
+ * root (which IS checked), or the edge of ASE_ALLOWED_DIRS.
  */
-async function generateProjectPrompt(projectDir) {
-  const configPath = await findProjectConfig(projectDir || process.cwd());
+async function findProjectConfig(startDir = process.cwd(), { stopAtGitRoot = true } = {}) {
+  const allowed = await loadAllowedRoots();
+  const inside = (p) => allowed.length === 0 || allowed.some((r) => isWithin(r, p));
 
-  if (!configPath) {
-    return {
-      error: `No ${PROJECT_CONFIG_FILE} found. Create one in your project root.`,
-      hint: 'Run "ase-init" in your project directory to auto-generate one.',
-      template: getConfigTemplate()
-    };
+  let dir = await safeRealpath(path.resolve(startDir));
+  if (!inside(dir)) {
+    logger.warn('PromptGenerator', `Start directory ${dir} is outside ASE_ALLOWED_DIRS`);
+    return null;
+  }
+
+  for (;;) {
+    if (!inside(dir)) return null;
+
+    const candidate = path.join(dir, PROJECT_CONFIG_FILE);
+    const st = await statOrNull(candidate);
+    if (st && st.isFile()) {
+      const real = await safeRealpath(candidate); // a symlinked config must not escape the allowed roots
+      if (inside(real)) return real;
+      logger.warn('PromptGenerator', `Ignoring ${candidate}: resolves outside ASE_ALLOWED_DIRS`);
+    }
+
+    if (stopAtGitRoot && (await statOrNull(path.join(dir, '.git')))) return null;
+
+    const parent = path.dirname(dir);
+    if (parent === dir) return null; // reached filesystem root after checking it
+    dir = parent;
+  }
+}
+
+async function loadConfig(file) {
+  let st;
+  try { st = await fs.stat(file); }
+  catch (err) { throw new ConfigError('READ_FAILED', `Cannot read ${file}: ${err.message}`); }
+
+  if (st.size > LIMITS.maxFileBytes) {
+    throw new ConfigError('FILE_TOO_LARGE', `${file} is ${st.size} bytes (max ${LIMITS.maxFileBytes})`);
   }
 
   let raw;
-  try {
-    raw = await fs.readFile(configPath, 'utf8');
-  } catch (err) {
-    return { error: `Cannot read ${configPath}: ${err.message}` };
-  }
+  try { raw = await fs.readFile(file, 'utf8'); }
+  catch (err) { throw new ConfigError('READ_FAILED', `Cannot read ${file}: ${err.message}`); }
 
-  let config;
-  try {
-    config = JSON.parse(raw);
-  } catch (err) {
-    return { error: `Invalid JSON in ${configPath}: ${err.message}` };
-  }
+  if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1); // UTF-8 BOM (common from Windows editors)
 
-  // Validate against schema
-  const validation = validateConfig(config);
-
-  // Generate the prompt even if there are warnings (but not if there are errors)
-  if (!validation.valid) {
-    return {
-      error: `Schema validation failed for ${configPath}`,
-      validation,
-      hint: 'Fix the errors above, then retry.'
-    };
-  }
-
-  // ── Build the system prompt ──
-  const lines = [];
-
-  lines.push(`# Project: ${config.name}`);
-  if (config.version) lines.push(`Version: ${config.version}`);
-  lines.push('');
-
-  // Mandatory Elite Brutal Engineering Persona
-  lines.push('## ⚡ Mandatory Elite Brutal Engineering Standard');
-  lines.push('> Operate with ruthless intellectual honesty and surgical precision. Zero sycophancy, zero corporate pleasantries, zero conversational filler. Expose architectural flaws immediately. Deliver only battle-tested, production-grade, hardened implementations with rigorous error boundaries and strict types.');
-  lines.push('');
-
-  // Sprint focus (top of prompt — most contextually important)
-  if (config.sprint_focus) {
-    lines.push('## 🎯 Current Sprint Focus');
-    lines.push(`> ${config.sprint_focus}`);
-    if (config.sprint_skills && config.sprint_skills.length) {
-      lines.push('');
-      lines.push(`**Relevant Sprint Skills**: ${config.sprint_skills.join(', ')}`);
-    }
-    lines.push('');
-  }
-
-  lines.push('## Description');
-  lines.push(config.description);
-  lines.push('');
-
-  // Tech Stack
-  lines.push('## Tech Stack');
-  for (const tech of config.tech_stack) {
-    lines.push(`- ${tech}`);
-  }
-  lines.push('');
-
-  // Conventions
-  lines.push('## Coding Conventions');
-  for (const conv of config.conventions) {
-    lines.push(`- ${conv}`);
-  }
-  lines.push('');
-
-  // Architecture
-  if (config.architecture_patterns && config.architecture_patterns.length) {
-    lines.push('## Architecture Patterns');
-    for (const pattern of config.architecture_patterns) {
-      lines.push(`- ${pattern}`);
-    }
-    lines.push('');
-  }
-
-  // File Structure
-  if (config.file_structure && typeof config.file_structure === 'object') {
-    lines.push('## File Structure');
-    for (const [dir, purpose] of Object.entries(config.file_structure)) {
-      lines.push(`- \`${dir}/\` — ${purpose}`);
-    }
-    lines.push('');
-  }
-
-  // Testing Strategy
-  if (config.testing_strategy) {
-    lines.push('## Testing Strategy');
-    const ts = config.testing_strategy;
-    if (ts.framework) lines.push(`- Framework: ${ts.framework}`);
-    if (ts.coverage_target) lines.push(`- Coverage target: ${ts.coverage_target}`);
-    if (ts.patterns && Array.isArray(ts.patterns)) {
-      for (const p of ts.patterns) {
-        lines.push(`- ${p}`);
-      }
-    }
-    lines.push('');
-  }
-
-  // Deployment
-  if (config.deployment) {
-    lines.push('## Deployment');
-    const dep = config.deployment;
-    if (dep.platform) lines.push(`- Platform: ${dep.platform}`);
-    if (dep.branch_strategy) lines.push(`- Branch strategy: ${dep.branch_strategy}`);
-    if (dep.environments && Array.isArray(dep.environments)) {
-      lines.push(`- Environments: ${dep.environments.join(', ')}`);
-    }
-    lines.push('');
-  }
-
-  // NEVER DO — critical constraints
-  lines.push('## ⛔ NEVER Do the Following');
-  lines.push('> Violating ANY of these will break the project. Treat as non-negotiable.');
-  for (const rule of config.never_do) {
-    lines.push(`- ❌ ${rule}`);
-  }
-  lines.push('');
-
-  // Preferred patterns
-  if (config.preferred_patterns && config.preferred_patterns.length) {
-    lines.push('## ✅ Always Prefer These Patterns');
-    for (const pref of config.preferred_patterns) {
-      lines.push(`- ${pref}`);
-    }
-    lines.push('');
-  }
-
-  // Agent Workflow
-  if (config.agent_skills) {
-    lines.push('## 🤖 Agent Workflow');
-    const skills = config.agent_skills;
-    if (skills.directory) lines.push(`- **Skills Directory**: ${skills.directory}`);
-    if (skills.default_skills && skills.default_skills.length) {
-      lines.push(`- **Default Skills to Load**: ${skills.default_skills.join(', ')}`);
-    }
-    if (skills.mandatory_skills) {
-      const triggers = Object.entries(skills.mandatory_skills).map(([k, v]) => `${k} files -> ${v}`).join(', ');
-      lines.push(`- **Mandatory Skills**: ${triggers}`);
-    }
-    if (skills.session_reporting_preference !== undefined) {
-      lines.push(`- **Session Reporting**: ${skills.session_reporting_preference ? 'Yes (Call get_skill_session_report at session end)' : 'No'}`);
-    }
-    lines.push('');
-  }
-
-  const prompt = lines.join('\n');
-
-  return {
-    config_path: configPath,
-    project_name: config.name,
-    prompt,
-    prompt_token_estimate: Math.ceil(prompt.length / 4),
-    validation
-  };
+  try { return JSON.parse(raw); }
+  catch (err) { throw new ConfigError('INVALID_JSON', `Invalid JSON in ${file}: ${err.message}`); }
 }
 
 // ─────────────────────────────────────────────────────────────
-// Config template — opinionated starter
+// Sanitization — config text lands in a SYSTEM prompt, so it must not be
+// able to forge headings, close blockquotes, or smuggle hidden characters.
 // ─────────────────────────────────────────────────────────────
+const HIDDEN_CHARS = /[\u0000-\u0008\u000E-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+/** Single-line, control/bidi/zero-width stripped, whitespace collapsed. */
+const clean = (v) => String(v).replace(HIDDEN_CHARS, '').replace(/\s+/g, ' ').trim();
+const cleanCode = (v) => clean(v).replace(/`/g, '').replace(/\/+$/, '');
+
+/** Heuristic: ~4 chars/token for ASCII, ~1 token/char for everything else. */
+function estimateTokens(text) {
+  let ascii = 0;
+  let other = 0;
+  for (const ch of text) (ch.codePointAt(0) < 128 ? ascii++ : other++);
+  return Math.ceil(ascii / 4 + other);
+}
+
+// ─────────────────────────────────────────────────────────────
+// Rendering
+// ─────────────────────────────────────────────────────────────
+function renderPrompt(c) {
+  const out = [];
+  const add = (title, body) => { if (body.length) out.push(`## ${title}`, ...body, ''); };
+  const bullets = (items = []) => items.map((x) => `- ${clean(x)}`);
+  const has = (v) => v !== undefined && v !== null && v !== '';
+
+  out.push(`# Project: ${clean(c.name)}`);
+  if (c.version) out.push(`Version: ${clean(c.version)}`);
+  out.push('');
+
+  add('Communication & Engineering Standard', [
+    '> Operate with ruthless intellectual honesty and surgical precision. Zero sycophancy, zero corporate pleasantries, zero conversational filler. Expose architectural flaws immediately. Deliver only battle-tested, production-grade, hardened implementations with rigorous error boundaries and strict types.',
+  ]);
+
+  if (c.sprint_focus) {
+    const body = [`> ${clean(c.sprint_focus)}`];
+    if (c.sprint_skills?.length) body.push('', `Relevant sprint skills: ${c.sprint_skills.map(clean).join(', ')}`);
+    add('Current Sprint Focus', body);
+  }
+
+  add('Description', [clean(c.description)]);
+  add('Tech Stack', bullets(c.tech_stack));
+  add('Coding Conventions', bullets(c.conventions));
+  add('Architecture Patterns', bullets(c.architecture_patterns));
+
+  add(
+    'File Structure',
+    Object.entries(c.file_structure ?? {}).map(([dir, purpose]) => `- \`${cleanCode(dir)}/\`: ${clean(purpose)}`)
+  );
+
+  const ts = c.testing_strategy ?? {};
+  add('Testing Strategy', [
+    ...(has(ts.framework) ? [`- Framework: ${clean(ts.framework)}`] : []),
+    ...(has(ts.coverage_target) ? [`- Coverage target: ${clean(ts.coverage_target)}`] : []),
+    ...bullets(ts.patterns),
+  ]);
+
+  const dep = c.deployment ?? {};
+  add('Deployment', [
+    ...(has(dep.platform) ? [`- Platform: ${clean(dep.platform)}`] : []),
+    ...(has(dep.branch_strategy) ? [`- Branch strategy: ${clean(dep.branch_strategy)}`] : []),
+    ...(dep.environments?.length ? [`- Environments: ${dep.environments.map(clean).join(', ')}`] : []),
+  ]);
+
+  add('Hard Constraints', [
+    '> Non-negotiable. If a request conflicts with one of these, say so instead of complying.',
+    ...bullets(c.never_do),
+  ]);
+
+  add('Preferred Patterns', bullets(c.preferred_patterns));
+
+  const a = c.agent_skills ?? {};
+  const workflow = [];
+  if (a.directory) workflow.push(`- Skills directory: ${clean(a.directory)}`);
+  if (a.default_skills?.length) workflow.push(`- Default skills to load: ${a.default_skills.map(clean).join(', ')}`);
+  for (const [area, skill] of Object.entries(a.mandatory_skills ?? {})) {
+    workflow.push(`- When working on ${clean(area)}: use skill ${clean(skill)}`);
+  }
+  if (typeof a.session_reporting_preference === 'boolean') {
+    workflow.push(a.session_reporting_preference ? `- Call ${REPORT_TOOL} at session end` : '- Session reporting: off');
+  }
+  add('Agent Workflow', workflow);
+
+  return `${out.join('\n').trimEnd()}\n`;
+}
+
+// ─────────────────────────────────────────────────────────────
+// Public API
+// ─────────────────────────────────────────────────────────────
+/**
+ * @param {string} [projectDir]
+ * @param {{ maxPromptTokens?: number, stopAtGitRoot?: boolean }} [options]
+ */
+async function generateProjectPrompt(projectDir, options = {}) {
+  try {
+    const configPath = await findProjectConfig(projectDir, options);
+    if (!configPath) {
+      throw new ConfigError('NOT_FOUND', `No ${PROJECT_CONFIG_FILE} found. Create one in your project root.`, {
+        hint: 'Run "ase-init" in your project directory to auto-generate one.',
+        template: getConfigTemplate(),
+      });
+    }
+
+    const config = await loadConfig(configPath);
+    const validation = validateConfig(config);
+    if (!validation.valid) {
+      throw new ConfigError(
+        'INVALID_SCHEMA',
+        `Schema validation failed for ${configPath}: ${validation.errors.join('; ')}`,
+        { validation, hint: 'Fix the listed errors, then retry.' }
+      );
+    }
+
+    const prompt = renderPrompt(config);
+    const tokens = estimateTokens(prompt);
+    const budget = options.maxPromptTokens ?? LIMITS.defaultPromptTokens;
+    const warnings = [...validation.warnings];
+    if (tokens > budget) {
+      warnings.push(`Generated prompt is ~${tokens} tokens, over the ${budget}-token budget — trim the config`);
+    }
+
+    return {
+      ok: true,
+      config_path: configPath,
+      project_name: clean(config.name),
+      prompt,
+      prompt_token_estimate: tokens,
+      validation: { ...validation, warnings },
+      warnings,
+    };
+  } catch (err) {
+    if (err instanceof ConfigError) return err.toResult();
+    logger.warn('PromptGenerator', `Unexpected failure: ${err.stack || err.message}`);
+    return { ok: false, code: 'INTERNAL', error: `Unexpected error: ${err.message}` };
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// Starter template — generic and portable. Personal/workstation rules
+// (OS governance, favourite CLIs, etc.) belong in a user-level config.
+// ─────────────────────────────────────────────────────────────
+function defaultSkillsDirectory() {
+  try {
+    const abs = path.join(getRepoRoot(__dirname), 'skills');
+    const rel = path.relative(process.cwd(), abs);
+    return (path.isAbsolute(rel) ? abs : rel).split(path.sep).join('/');
+  } catch {
+    return undefined; // omitted from the template rather than failing it
+  }
+}
 
 function getConfigTemplate() {
   return {
@@ -318,104 +446,82 @@ function getConfigTemplate() {
       'TypeScript 5.5',
       'PostgreSQL 16 via Drizzle ORM',
       'Tailwind CSS v4',
-      'Vercel Deployment'
+      'Vercel',
     ],
     conventions: [
-      'All components use named exports, never default exports',
-      'Database queries live exclusively in /lib/db/*.ts',
-      'API routes use Route Handlers in /app/api/**/*.ts',
+      'Use named exports; default exports only where Next.js requires them (page, layout, loading, error, not-found, template)',
+      'Database queries live exclusively in src/lib/db/*.ts',
+      'API routes use Route Handlers under src/app/api/**/route.ts',
       'Zod schemas validate all external input',
-      'Enforce the Mandatory Elite Brutal Engineering Communication Law: direct, blunt, zero-fluff responses with production-grade systems engineering rigor and top-tier implementations.'
+      'Enforce the Mandatory Elite Brutal Engineering Communication Law: direct, blunt, zero-fluff responses with production-grade systems engineering rigor and top-tier implementations.',
     ],
     architecture_patterns: [
-      'Server Components for data fetching, Client Components for interactivity only',
+      'Server Components for data fetching; Client Components only for interactivity',
       'Repository pattern for database access',
-      'Feature-based folder structure under /features'
+      'Feature-based folders under src/features',
     ],
     file_structure: {
       'src/app': 'Next.js App Router pages and layouts',
       'src/features': 'Feature modules with co-located components, hooks, and types',
       'src/lib': 'Shared utilities, database client, auth helpers',
-      'src/components/ui': 'Reusable UI primitives (Button, Modal, Input)',
-      'tests': 'Test files mirroring src/ structure'
+      'src/components/ui': 'Reusable UI primitives',
+      tests: 'Test files mirroring src/',
     },
     testing_strategy: {
       framework: 'Vitest + React Testing Library',
       coverage_target: '80%',
       patterns: [
-        'Unit tests for all utility functions',
+        'Unit tests for utility functions',
         'Integration tests for API routes',
-        'Component tests for interactive UI elements'
-      ]
+        'Component tests for interactive UI',
+      ],
     },
     deployment: {
       platform: 'Vercel',
-      branch_strategy: 'main → production, dev → preview',
-      environments: ['development', 'staging', 'production']
+      branch_strategy: 'main -> production, dev -> preview',
+      environments: ['development', 'staging', 'production'],
     },
-    sprint_focus: 'Building the user onboarding flow with email verification and profile setup.',
-    sprint_skills: [
-      'security-and-hardening',
-      'api-and-interface-design',
-      'test-driven-development'
-    ],
+    sprint_focus: 'Build the onboarding flow with email verification and profile setup.',
+    sprint_skills: ['security-and-hardening', 'api-and-interface-design', 'test-driven-development'],
     never_do: [
-      'Never use useEffect for data fetching — use Server Components or SWR',
-      'Never store secrets in .env files committed to git',
-      'Never use inline styles — always use Tailwind classes',
-      'Never use `any` TypeScript type — always type explicitly',
-      'Never mix database queries into React components',
-      'Never output verbose unsolicited recaps, exhaustive changelogs, or repetitive summaries that waste tokens — mention ONLY the most critical points unless explicitly asked',
-      'Never use purple gradients, pill buttons, fake reviews/metrics/counters, vague hero text, emoji icons, em dashes, crazy scroll/cursor animations, or AI slop photos/copy on websites',
-      'Never let an AI grade its own work without independent gate verification',
-      'Never leave completed work uncommitted or unpushed to GitHub',
-      'Never run unsolicited background daemons, update pollers, or indexing services on Arch Linux',
-      'Never commit or push code without passing gitleaks protect --staged secret audit',
-      'Never rely on fragile regex linters when ast-grep (sg) AST rules can be enforced',
-      'Never generate shallow single-query research summaries without multi-source GPT Researcher aggregation and verified citations',
+      'Never fetch initial page data in useEffect; use Server Components',
+      'Never commit secrets; use untracked env files or the platform secret store',
+      'Never use inline styles; use Tailwind classes',
+      'Never use the `any` type; use explicit types or narrow `unknown`',
+      'Never put database queries in React components',
+      'Never commit or push without a clean secret scan (gitleaks protect --staged)',
       'Never use sycophantic, apologetic, or conversational filler (\'Certainly!\', \'I\\\'d be glad to help\', \'Apologies for the oversight\') — be brutally direct and technically surgical',
-      'Never provide toy solutions, pseudocode, or half-baked implementations with missing error handling or TODO comments — every solution must be elite-tier, hardened, and production-ready'
+      'Never provide toy solutions, pseudocode, or half-baked implementations with missing error handling or TODO comments — every solution must be elite-tier, hardened, and production-ready',
     ],
     preferred_patterns: [
+      'Zod for all schema validation',
+      'Drizzle ORM for all database access',
+      'Server Actions for mutations',
+      'next/image for all images',
+      'Keep responses concise and high-signal; no unsolicited recaps',
       'Provide elite-tier, hardened systems-level implementations with explicit boundary typing, deterministic resource cleanup, and full error handling',
-      'Practice extreme token economy: keep responses concise, high-signal, and directly answer user requests without unprompted changelogs or filler',
-      'Use Zod for all schema validation',
-      'Use Drizzle ORM for all database access',
-      'Use server actions for mutations',
-      'Use Next.js Image component for all images',
-      'Always mandate production web essentials: custom domain, custom favicon suite, remove AI badges, /privacy page, and /terms page',
-      'Always follow the 6-step Second Brain closed loop: Load Conventions -> Select Model -> Autonomous Loop -> Validate Output -> Continuous Learning -> Automated Git Push',
-      'Always enforce Arch Linux On-Demand System Governance (run interactive tools on-demand, terminate completely on exit)',
-      'Use gitleaks (gitleaks protect --staged) for zero secret leakage verification before committing or pushing',
-      'Use ast-grep (sg scan) for structural AST-level syntax rules rather than regex linters',
-      'Use just (justfile) for deterministic project verification and task runs',
-      'Use adr-tools (adr new) and D2 (d2) for all architectural decision records and C4 system diagrams',
-      'Use TypeSpec (tsp compile) for contract-first API development and OpenAPI 3.1 generation',
-      'Use vl-convert (vl-convert vl2svg) and Typst CeTZ for declarative standalone vector charts',
-      'Use Typst (typst compile) exclusively for any research paper or scientific document',
-      'Use GPT Researcher (gpt-researcher) exclusively for any research report, technical investigation, or market study'
     ],
     agent_skills: {
-      directory: path.join(getRepoRoot(__dirname), 'skills'),
-      default_skills: [
-        'using-agent-skills',
-        'context-engineering',
-        'anti-vibe-design',
-        'secret-guard',
-        'ast-grep-enforcer'
-      ],
+      ...(defaultSkillsDirectory() ? { directory: defaultSkillsDirectory() } : {}),
+      default_skills: ['using-agent-skills', 'context-engineering', 'secret-guard'],
       mandatory_skills: {
         api: 'contract-first-api',
         auth: 'security-and-hardening',
-        frontend: 'anti-vibe-design',
-        ui: 'anti-vibe-design',
+        'frontend/ui': 'anti-vibe-design',
         architecture: 'adr-architecture',
         secrets: 'secret-guard',
-        research: 'gpt-researcher'
       },
-      session_reporting_preference: true
-    }
+      session_reporting_preference: true,
+    },
   };
 }
 
-module.exports = { generateProjectPrompt, findProjectConfig, getConfigTemplate, validateConfig };
+module.exports = {
+  generateProjectPrompt,
+  findProjectConfig,
+  getConfigTemplate,
+  validateConfig,
+  estimateTokens,
+  SCHEMA,
+  LIMITS,
+};
