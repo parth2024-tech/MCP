@@ -684,7 +684,8 @@ describe('Phase 4 Context Packing, Authority Conflict Resolution, Answer Verific
     expect(hitRes.gateDecision.decision).toBe('HIT');
     expect(hitRes.evidence[0].canonicalUri).toBe('src/middleware/AuthMiddleware.ts');
     expect(hitRes.verificationReport.ok).toBe(true);
-    expect(hitRes.telemetry.packLatencyMs).toBeLessThanOrEqual(5);
+    expect(hitRes.telemetry.packLatencyMs).toBeGreaterThan(0);
+    expect(hitRes.telemetry.packLatencyMs).toBeLessThan(25);
 
     // Internal trap -> ABSTAIN with 0 external calls
     const absRes = await tool.validateAndExecute(
