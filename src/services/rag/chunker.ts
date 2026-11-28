@@ -9,6 +9,9 @@ import type {
   TrustTier,
 } from '../../types/rag-providers';
 import { MAX_CHILD_WORDPIECES } from './rag-store';
+import { extractSymbolTokens } from './symbols';
+
+export { extractSymbolTokens };
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const babelParser = require('@babel/parser') as {
@@ -100,34 +103,6 @@ export function normalizeContent(raw: string): string {
 
 export function toPosixRelPath(relPath: string): string {
   return relPath.split(path.sep).join('/').replace(/^\.\//, '');
-}
-
-/**
- * Extracts and decomposes camelCase, PascalCase, snake_case, and kebab-case
- * identifiers so SQLite FTS5 unicode61 indexes every sub-token alongside the identifier.
- */
-export function extractSymbolTokens(text: string): string {
-  const out = new Set<string>();
-  const matches = text.match(/[A-Za-z_][A-Za-z0-9_]{2,}|[a-z0-9]+(?:-[a-z0-9]+)+/g);
-  if (!matches) return '';
-
-  for (const raw of matches) {
-    const lower = raw.toLowerCase();
-    out.add(lower);
-    const split = raw
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-      .replace(/[_-]+/g, ' ')
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((t) => t.length >= 2);
-    for (const part of split) {
-      out.add(part);
-    }
-    if (out.size >= 160) break;
-  }
-
-  return Array.from(out).join(' ');
 }
 
 function shortenPathMiddle(relPath: string): string {
@@ -539,12 +514,25 @@ export function chunkCodeFile(
       let preambleStart = 1;
       let preambleEnd = 0;
 
+      // Preserve leading module JSDoc / comments before the first AST statement
+      const firstStmtLine = ast.program.body[0]?.loc?.start.line ?? lines.length + 1;
+      if (firstStmtLine > 1) {
+        const header = lines.slice(0, firstStmtLine - 1).join('\n').trim();
+        if (header.length > 0) {
+          preambleLines.push(header);
+          preambleEnd = firstStmtLine - 1;
+        }
+      }
+
       for (const stmt of ast.program.body) {
         const loc = stmt.loc;
         if (!loc) continue;
 
         const targetNode =
-          stmt.type === 'ExportNamedDeclaration' && stmt.declaration ? stmt.declaration : stmt;
+          (stmt.type === 'ExportNamedDeclaration' || stmt.type === 'ExportDefaultDeclaration') &&
+          stmt.declaration
+            ? stmt.declaration
+            : stmt;
 
         const isMajorDecl =
           targetNode.type === 'FunctionDeclaration' ||

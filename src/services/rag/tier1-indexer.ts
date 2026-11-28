@@ -42,11 +42,22 @@ export interface Tier1IndexerOptions {
 
 function classifyTier1File(posixRelPath: string): { sourceKind: SourceKind; authorityRank: number } | null {
   const ext = path.posix.extname(posixRelPath).toLowerCase();
+  if (posixRelPath.startsWith('docs/vietnamese/')) {
+    return null;
+  }
   if (posixRelPath.startsWith('docs/adr/') && DOC_EXTS.has(ext)) {
     return { sourceKind: 'adr', authorityRank: 90 };
   }
-  if (posixRelPath.startsWith('skills/') && DOC_EXTS.has(ext)) {
-    return { sourceKind: 'skill', authorityRank: 85 };
+  if (posixRelPath.startsWith('skills/')) {
+    if (
+      path.posix.basename(posixRelPath) === 'SKILL.md' &&
+      !posixRelPath.includes('/scripts/') &&
+      !posixRelPath.includes('/examples/') &&
+      !posixRelPath.includes('/benchmarks/')
+    ) {
+      return { sourceKind: 'skill', authorityRank: 85 };
+    }
+    return null;
   }
   if (posixRelPath.startsWith('docs/') && DOC_EXTS.has(ext)) {
     return { sourceKind: 'doc', authorityRank: 75 };
@@ -76,12 +87,19 @@ async function walkFiles(absDir: string, repoRoot: string, maxBytes: number, out
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(absDir, entry.name);
+    const rel = toPosixRelPath(path.relative(repoRoot, full));
+    if (rel === 'docs/vietnamese' || rel.startsWith('docs/vietnamese/')) continue;
     if (entry.isDirectory()) {
+      if (
+        rel.startsWith('skills/') &&
+        (entry.name === 'scripts' || entry.name === 'examples' || entry.name === 'benchmarks')
+      ) {
+        continue;
+      }
       await walkFiles(full, repoRoot, maxBytes, out);
       continue;
     }
     if (!entry.isFile()) continue;
-    const rel = toPosixRelPath(path.relative(repoRoot, full));
     if (!classifyTier1File(rel)) continue;
     try {
       const st = await fs.stat(full);

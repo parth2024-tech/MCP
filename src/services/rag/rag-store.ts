@@ -11,6 +11,7 @@ import type {
   TrustTier,
   VectorSearchHit,
 } from '../../types/rag-providers';
+import { tokenizeProseForFts } from './symbols';
 
 const { getAseHome } = require('../../utils/ase-home') as { getAseHome: () => string };
 const { logger } = require('../../utils/logger') as {
@@ -276,24 +277,13 @@ function copyAlignedFloat32(blob: Buffer, target: Float32Array, offsetFloats: nu
 }
 
 export function buildFtsMatchQuery(rawQuery: string): string {
-  const tokens = rawQuery
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/i)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+  const tokens = tokenizeProseForFts(rawQuery);
   if (tokens.length === 0) {
     return '';
   }
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const tok of tokens) {
-    if (seen.has(tok)) continue;
-    seen.add(tok);
-    unique.push(tok);
-    if (unique.length >= 24) break;
-  }
-  // Quote every token so FTS5 operators (AND, OR, NOT, NEAR) never cause syntax errors.
-  return unique.map((t) => `"${t}"`).join(' OR ');
+  // Quote every literal token so '-', '/', ':', '.', and boolean keywords (AND/OR/NOT/NEAR)
+  // never trigger FTS5 syntax errors or negation operators.
+  return tokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
 }
 
 export class RagStore {
@@ -681,21 +671,64 @@ export class RagStore {
     const count = this.cachedMeta.length;
     if (count === 0) return [];
 
-    const scored: VectorSearchHit[] = [];
+    const cap = Math.min(limit, count);
+    const topIdx = new Int32Array(cap);
+    const topScores = new Float64Array(cap);
+    let filled = 0;
+    let minSlot = 0;
+    let minScore = -Infinity;
+
     const vecs = this.cachedVectors;
+    const meta = this.cachedMeta;
 
     for (let i = 0; i < count; i++) {
-      const m = this.cachedMeta[i];
+      const m = meta[i];
       if (m.expiresAt !== null && m.expiresAt <= nowMs) continue;
-      if (tierFilter && !tierFilter.has(m.tier)) continue;
+      if (tierFilter !== null && !tierFilter.has(m.tier)) continue;
 
       const base = i * EMBED_DIMS;
       let dot = 0;
-      for (let d = 0; d < EMBED_DIMS; d++) {
-        dot += qNorm[d] * vecs[base + d];
+      for (let d = 0; d < EMBED_DIMS; d += 8) {
+        dot +=
+          qNorm[d] * vecs[base + d] +
+          qNorm[d + 1] * vecs[base + d + 1] +
+          qNorm[d + 2] * vecs[base + d + 2] +
+          qNorm[d + 3] * vecs[base + d + 3] +
+          qNorm[d + 4] * vecs[base + d + 4] +
+          qNorm[d + 5] * vecs[base + d + 5] +
+          qNorm[d + 6] * vecs[base + d + 6] +
+          qNorm[d + 7] * vecs[base + d + 7];
       }
 
-      scored.push({
+      if (filled < cap) {
+        topIdx[filled] = i;
+        topScores[filled] = dot;
+        if (filled === 0 || dot < minScore) {
+          minScore = dot;
+          minSlot = filled;
+        }
+        filled++;
+      } else if (dot > minScore) {
+        topIdx[minSlot] = i;
+        topScores[minSlot] = dot;
+        // Re-scan tiny bounded top-K array to locate new minimum
+        let nextMin = topScores[0];
+        let nextSlot = 0;
+        for (let k = 1; k < cap; k++) {
+          if (topScores[k] < nextMin) {
+            nextMin = topScores[k];
+            nextSlot = k;
+          }
+        }
+        minScore = nextMin;
+        minSlot = nextSlot;
+      }
+    }
+
+    const winners: VectorSearchHit[] = new Array(filled);
+    for (let k = 0; k < filled; k++) {
+      const m = meta[topIdx[k]];
+      winners[k] = {
         chunkId: m.chunkId,
         parentId: m.parentId,
         docId: m.docId,
@@ -705,18 +738,18 @@ export class RagStore {
         headingPath: m.headingPath,
         version: m.version,
         indexedText: m.indexedText,
-        score: dot,
-      });
+        score: topScores[k],
+      };
     }
 
-    scored.sort(
+    winners.sort(
       (a, b) =>
         b.score - a.score ||
         b.authorityRank - a.authorityRank ||
         a.chunkId - b.chunkId
     );
 
-    return scored.slice(0, limit);
+    return winners;
   }
 
   searchBm25(queryText: string, options: SearchFilterOptions = {}): Bm25SearchHit[] {
@@ -741,22 +774,28 @@ export class RagStore {
       raw_bm25: number;
     }
 
-    // FTS5 bm25() returns negative scores where more-negative means better match.
+    // Sort & slice inside FTS5 CTE first before 3-table B-tree join on winning rowids.
     const rows = this.db
-      .prepare<[string, number, number], Bm25Row>(
-        `SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
+      .prepare<[string, number, number, number], Bm25Row>(
+        `WITH hits AS (
+           SELECT rowid AS chunk_id, bm25(rag_chunks_fts, 1.0, 2.0) AS raw_bm25
+           FROM rag_chunks_fts
+           WHERE rag_chunks_fts MATCH ?
+           ORDER BY raw_bm25 ASC
+           LIMIT ?
+         )
+         SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
                 d.canonical_uri, p.heading_path, c.version, c.indexed_text,
-                bm25(rag_chunks_fts, 1.0, 2.0) AS raw_bm25
-         FROM rag_chunks_fts
-         JOIN rag_chunks c ON c.chunk_id = rag_chunks_fts.rowid
+                h.raw_bm25
+         FROM hits h
+         JOIN rag_chunks c ON c.chunk_id = h.chunk_id
          JOIN rag_documents d ON d.doc_id = c.doc_id
          JOIN rag_parents p ON p.parent_id = c.parent_id
-         WHERE rag_chunks_fts MATCH ?
-           AND (c.expires_at IS NULL OR c.expires_at > ?)
-         ORDER BY raw_bm25 ASC, c.authority_rank DESC, c.chunk_id ASC
+         WHERE (c.expires_at IS NULL OR c.expires_at > ?)
+         ORDER BY h.raw_bm25 ASC, c.authority_rank DESC, c.chunk_id ASC
          LIMIT ?`
       )
-      .all(matchExpr, nowMs, limit * 2);
+      .all(matchExpr, Math.max(limit * 3, 120), nowMs, limit * 2);
 
     const out: Bm25SearchHit[] = [];
     for (const r of rows) {
@@ -887,6 +926,303 @@ export class RagStore {
       tokenCount: r.token_count,
       content: r.content,
     }));
+  }
+
+  /**
+   * Resolves seed graph node IDs for a set of retrieved documents and parents.
+   */
+  getSeedNodesForResults(docIds: readonly number[], parentIds: readonly number[]): string[] {
+    this.assertOpen();
+    const out = new Set<string>();
+
+    if (docIds.length > 0) {
+      const ph = docIds.map(() => '?').join(', ');
+      const docRows = this.db
+        .prepare<number[], { canonical_uri: string }>(
+          `SELECT canonical_uri FROM rag_documents WHERE doc_id IN (${ph})`
+        )
+        .all(...docIds);
+      for (const r of docRows) {
+        out.add(`file:${r.canonical_uri}`);
+      }
+    }
+
+    if (parentIds.length > 0) {
+      const ph = parentIds.map(() => '?').join(', ');
+      const nodeRows = this.db
+        .prepare<number[], { node_id: string }>(
+          `SELECT node_id FROM rag_nodes WHERE parent_id IN (${ph})`
+        )
+        .all(...parentIds);
+      for (const r of nodeRows) {
+        out.add(r.node_id);
+      }
+    }
+
+    return Array.from(out);
+  }
+
+  /**
+   * Resolves graph neighbor node_ids (e.g. from 1-hop rag_edges traversal) into
+   * representative chunks/parents so they can be injected into the candidate pool.
+   */
+  getRepresentativeChunksByNodeIds(
+    nodeIds: readonly string[],
+    options: SearchFilterOptions = {}
+  ): VectorSearchHit[] {
+    this.assertOpen();
+    if (nodeIds.length === 0) return [];
+
+    const nowMs = options.nowMs ?? Date.now();
+    const limit = Math.max(1, options.limit ?? 30);
+    const tierFilter = options.tiers && options.tiers.length > 0 ? new Set(options.tiers) : null;
+
+    const ph = nodeIds.map(() => '?').join(', ');
+    interface NodeRef {
+      node_id: string;
+      doc_id: number;
+      parent_id: number | null;
+    }
+
+    const nodeRows = this.db
+      .prepare<string[], NodeRef>(
+        `SELECT node_id, doc_id, parent_id FROM rag_nodes WHERE node_id IN (${ph})`
+      )
+      .all(...nodeIds);
+
+    const byParentStmt = this.db.prepare<[number, number], {
+      chunk_id: number;
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      heading_path: string;
+      version: string;
+      indexed_text: string;
+    }>(
+      `SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
+              d.canonical_uri, p.heading_path, c.version, c.indexed_text
+       FROM rag_chunks c
+       JOIN rag_documents d ON d.doc_id = c.doc_id
+       JOIN rag_parents p ON p.parent_id = c.parent_id
+       WHERE c.parent_id = ? AND (c.expires_at IS NULL OR c.expires_at > ?)
+       ORDER BY c.chunk_index ASC
+       LIMIT 1`
+    );
+
+    const byDocStmt = this.db.prepare<[number, number], {
+      chunk_id: number;
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      heading_path: string;
+      version: string;
+      indexed_text: string;
+    }>(
+      `SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
+              d.canonical_uri, p.heading_path, c.version, c.indexed_text
+       FROM rag_chunks c
+       JOIN rag_documents d ON d.doc_id = c.doc_id
+       JOIN rag_parents p ON p.parent_id = c.parent_id
+       WHERE c.doc_id = ? AND (c.expires_at IS NULL OR c.expires_at > ?)
+       ORDER BY p.start_line ASC, c.chunk_index ASC
+       LIMIT 1`
+    );
+
+    const seenParents = new Set<number>();
+    const out: VectorSearchHit[] = [];
+
+    for (const nr of nodeRows) {
+      const row = nr.parent_id !== null
+        ? byParentStmt.get(nr.parent_id, nowMs)
+        : byDocStmt.get(nr.doc_id, nowMs);
+      if (!row) continue;
+      if (tierFilter && !tierFilter.has(row.tier)) continue;
+      if (seenParents.has(row.parent_id)) continue;
+      seenParents.add(row.parent_id);
+
+      out.push({
+        chunkId: row.chunk_id,
+        parentId: row.parent_id,
+        docId: row.doc_id,
+        tier: row.tier,
+        authorityRank: row.authority_rank,
+        canonicalUri: row.canonical_uri,
+        headingPath: row.heading_path,
+        version: row.version,
+        indexedText: row.indexed_text,
+        score: 0,
+      });
+
+      if (out.length >= limit) break;
+    }
+
+    return out;
+  }
+
+  /**
+   * Checks whether a file path or suffix exists in rag_documents.
+   */
+  hasIndexedPath(pathCandidate: string): boolean {
+    this.assertOpen();
+    const clean = pathCandidate.replace(/^\.\//, '');
+    const exact = this.db
+      .prepare<[string], { c: number }>('SELECT 1 AS c FROM rag_documents WHERE canonical_uri = ? LIMIT 1')
+      .get(clean);
+    if (exact) return true;
+
+    const escaped = clean.replace(/[%_]/g, '\\$&');
+    const suffix = this.db
+      .prepare<[string], { c: number }>(
+        "SELECT 1 AS c FROM rag_documents WHERE canonical_uri LIKE ? ESCAPE '\\' LIMIT 1"
+      )
+      .get(`%/${escaped}`);
+    return suffix !== undefined;
+  }
+
+  /**
+   * Checks whether an exact identifier or phrase exists in indexed nodes or FTS5 chunks.
+   */
+  hasIndexedIdentifier(identifier: string): boolean {
+    this.assertOpen();
+    const symHit = this.db
+      .prepare<[string, string], { c: number }>(
+        'SELECT 1 AS c FROM rag_nodes WHERE label = ? OR node_id = ? LIMIT 1'
+      )
+      .get(identifier, `file:${identifier}`);
+    if (symHit) return true;
+
+    const cleanedPhrase = identifier
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2)
+      .join(' ');
+    if (!cleanedPhrase) return false;
+
+    const ftsHit = this.db
+      .prepare<[string], { rowid: number }>(
+        'SELECT rowid FROM rag_chunks_fts WHERE rag_chunks_fts MATCH ? LIMIT 1'
+      )
+      .get(`"${cleanedPhrase.replace(/"/g, '')}"`);
+    return ftsHit !== undefined;
+  }
+
+  /**
+   * Checks whether an identifier/phrase exists inside repo code/docs/ADRs (excluding community skills/).
+   */
+  hasIndexedInCodeOrDocs(identifier: string): boolean {
+    this.assertOpen();
+    const cleanedPhrase = identifier
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2)
+      .join(' ');
+    if (!cleanedPhrase) return false;
+
+    const hit = this.db
+      .prepare<[string], { rowid: number }>(
+        `SELECT f.rowid
+         FROM rag_chunks_fts f
+         JOIN rag_chunks c ON c.chunk_id = f.rowid
+         JOIN rag_documents d ON d.doc_id = c.doc_id
+         WHERE rag_chunks_fts MATCH ?
+           AND d.source_kind IN ('code', 'adr', 'config')
+         LIMIT 1`
+      )
+      .get(`"${cleanedPhrase.replace(/"/g, '')}"`);
+    return hit !== undefined;
+  }
+
+  hasIndexedNodeLabel(label: string): boolean {
+    this.assertOpen();
+    const row = this.db
+      .prepare<[string], { c: number }>('SELECT 1 AS c FROM rag_nodes WHERE label = ? LIMIT 1')
+      .get(label);
+    return row !== undefined;
+  }
+
+  /**
+   * Resolves repo-internal anchor documents (code/adr/doc) matching explicit file paths or symbol labels.
+   */
+  findRepoAnchorDocIds(filePaths: readonly string[], symbols: readonly string[]): number[] {
+    this.assertOpen();
+    const docIds = new Set<number>();
+
+    const exactUriStmt = this.db.prepare<[string], { doc_id: number }>(
+      "SELECT doc_id FROM rag_documents WHERE canonical_uri = ? AND source_kind IN ('code', 'adr', 'doc', 'config') LIMIT 3"
+    );
+    const suffixUriStmt = this.db.prepare<[string], { doc_id: number }>(
+      "SELECT doc_id FROM rag_documents WHERE canonical_uri LIKE ? ESCAPE '\\' AND source_kind IN ('code', 'adr', 'doc', 'config') LIMIT 3"
+    );
+    for (const fp of filePaths) {
+      const clean = fp.replace(/^\.\//, '');
+      const exact = exactUriStmt.all(clean);
+      if (exact.length > 0) {
+        for (const r of exact) docIds.add(r.doc_id);
+      } else {
+        const esc = clean.replace(/[%_]/g, '\\$&');
+        for (const r of suffixUriStmt.all(`%/${esc}`)) docIds.add(r.doc_id);
+      }
+    }
+
+    const symStmt = this.db.prepare<[string], { doc_id: number }>(
+      `SELECT DISTINCT n.doc_id
+       FROM rag_nodes n
+       JOIN rag_documents d ON d.doc_id = n.doc_id
+       WHERE n.label = ? AND d.source_kind IN ('code', 'adr', 'doc', 'config')
+       LIMIT 3`
+    );
+    for (const sym of symbols) {
+      for (const r of symStmt.all(sym)) docIds.add(r.doc_id);
+    }
+
+    return Array.from(docIds);
+  }
+
+  /**
+   * Checks whether a term appears anywhere inside anchorDocIds or their 1-hop graph neighbor docs.
+   */
+  checkAnchorNeighborhoodContains(anchorDocIds: readonly number[], term: string): boolean {
+    this.assertOpen();
+    if (anchorDocIds.length === 0) return false;
+    const expanded = new Set<number>(anchorDocIds);
+
+    // Expand by 2 hops via rag_edges so tool -> service -> helper chains stay connected
+    const seedNodes = this.getSeedNodesForResults(anchorDocIds, []);
+    if (seedNodes.length > 0) {
+      const neighbors = this.getGraphNeighbors(seedNodes, 2);
+      const neighborNodeIds = new Set<string>();
+      for (const e of neighbors) {
+        neighborNodeIds.add(e.sourceId);
+        neighborNodeIds.add(e.targetId);
+      }
+      const list = Array.from(neighborNodeIds);
+      if (list.length > 0) {
+        const ph = list.map(() => '?').join(', ');
+        const rows = this.db
+          .prepare<string[], { doc_id: number }>(`SELECT DISTINCT doc_id FROM rag_nodes WHERE node_id IN (${ph})`)
+          .all(...list);
+        for (const r of rows) expanded.add(r.doc_id);
+      }
+    }
+
+    const docList = Array.from(expanded);
+    const phDocs = docList.map(() => '?').join(', ');
+    const esc = term.toLowerCase().replace(/[%_]/g, '\\$&');
+    const rows = this.db
+      .prepare<(number | string)[], { indexed_text: string }>(
+        `SELECT indexed_text FROM rag_chunks
+         WHERE doc_id IN (${phDocs}) AND lower(indexed_text) LIKE ? ESCAPE '\\'`
+      )
+      .all(...docList, `%${esc}%`);
+
+    if (rows.length === 0) return false;
+    const escapedRe = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const wordRe = new RegExp(`\\b${escapedRe}\\b`, 'i');
+    return rows.some((r) => wordRe.test(r.indexed_text));
   }
 
   rebuildFts(): void {
