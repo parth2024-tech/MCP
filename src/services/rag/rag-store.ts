@@ -1,0 +1,934 @@
+import fs from 'fs';
+import path from 'path';
+import type {
+  Bm25SearchHit,
+  DocumentUpsertInput,
+  EdgeType,
+  GraphNeighbor,
+  ModelPinInfo,
+  ParentRecord,
+  SourceKind,
+  TrustTier,
+  VectorSearchHit,
+} from '../../types/rag-providers';
+
+const { getAseHome } = require('../../utils/ase-home') as { getAseHome: () => string };
+const { logger } = require('../../utils/logger') as {
+  logger: {
+    info: (tag: string, msg: string, details?: Record<string, unknown>) => void;
+    warn: (tag: string, msg: string, details?: Record<string, unknown>) => void;
+    error: (tag: string, msg: string, details?: Record<string, unknown>) => void;
+    debug: (tag: string, msg: string, details?: Record<string, unknown>) => void;
+  };
+};
+
+interface SqliteRunResult {
+  readonly changes: number;
+  readonly lastInsertRowid: number | bigint;
+}
+
+interface SqliteStatement<TParams extends unknown[] = unknown[], TRow = Record<string, unknown>> {
+  run(...params: TParams): SqliteRunResult;
+  get(...params: TParams): TRow | undefined;
+  all(...params: TParams): TRow[];
+}
+
+interface SqliteDatabase {
+  pragma(source: string, options?: { simple?: boolean }): unknown;
+  exec(source: string): void;
+  prepare<TParams extends unknown[] = unknown[], TRow = Record<string, unknown>>(
+    source: string
+  ): SqliteStatement<TParams, TRow>;
+  transaction<TArgs extends unknown[], TResult>(fn: (...args: TArgs) => TResult): (...args: TArgs) => TResult;
+  close(): void;
+}
+
+type BetterSqlite3Constructor = new (
+  filename: string,
+  options?: { readonly?: boolean; fileMustExist?: boolean }
+) => SqliteDatabase;
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const BetterSqlite3 = require('better-sqlite3') as BetterSqlite3Constructor;
+
+export const EMBED_DIMS = 384;
+export const EMBED_BYTES = EMBED_DIMS * 4;
+export const MAX_CHILD_WORDPIECES = 200;
+
+interface Migration {
+  readonly version: number;
+  readonly sql: string;
+}
+
+const MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     INTEGER PRIMARY KEY,
+        applied_at  INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rag_index_meta (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        embed_model_id  TEXT NOT NULL,
+        embed_revision  TEXT NOT NULL,
+        onnx_sha256     TEXT NOT NULL,
+        dimensions      INTEGER NOT NULL CHECK (dimensions = 384),
+        max_wordpieces  INTEGER NOT NULL CHECK (max_wordpieces > 0 AND max_wordpieces <= 256),
+        updated_at      INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rag_documents (
+        doc_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        tier            INTEGER NOT NULL CHECK (tier IN (1, 2, 3)),
+        authority_rank  INTEGER NOT NULL,
+        canonical_uri   TEXT NOT NULL,
+        source_kind     TEXT NOT NULL CHECK (source_kind IN ('code', 'skill', 'doc', 'adr', 'config', 'web')),
+        title           TEXT NOT NULL,
+        version         TEXT NOT NULL,
+        content_hash    TEXT NOT NULL,
+        simhash64       TEXT NULL,
+        updated_at      INTEGER NOT NULL,
+        expires_at      INTEGER NULL,
+
+        UNIQUE (tier, canonical_uri),
+        CHECK ((tier < 3 AND expires_at IS NULL) OR (tier = 3 AND expires_at IS NOT NULL)),
+        CHECK (
+          (tier = 1 AND authority_rank BETWEEN 70 AND 100) OR
+          (tier = 2 AND authority_rank BETWEEN 40 AND 69)  OR
+          (tier = 3 AND authority_rank BETWEEN 1  AND 30)
+        )
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_docs_tier_expires
+        ON rag_documents (tier, expires_at)
+        WHERE expires_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_docs_hash ON rag_documents (content_hash);
+
+      CREATE TABLE IF NOT EXISTS rag_parents (
+        parent_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_id       INTEGER NOT NULL REFERENCES rag_documents(doc_id) ON DELETE CASCADE,
+        section_key  TEXT NOT NULL,
+        heading_path TEXT NOT NULL,
+        start_line   INTEGER NOT NULL,
+        end_line     INTEGER NOT NULL,
+        token_count  INTEGER NOT NULL,
+        content      TEXT NOT NULL,
+
+        UNIQUE (doc_id, section_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_parents_doc ON rag_parents (doc_id);
+
+      CREATE TABLE IF NOT EXISTS rag_chunks (
+        chunk_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_id          INTEGER NOT NULL REFERENCES rag_documents(doc_id) ON DELETE CASCADE,
+        parent_id       INTEGER NOT NULL REFERENCES rag_parents(parent_id) ON DELETE CASCADE,
+        chunk_index     INTEGER NOT NULL,
+        tier            INTEGER NOT NULL CHECK (tier IN (1, 2, 3)),
+        authority_rank  INTEGER NOT NULL,
+        version         TEXT NOT NULL,
+        expires_at      INTEGER NULL,
+        metadata_prefix TEXT NOT NULL,
+        body_text       TEXT NOT NULL,
+        indexed_text    TEXT NOT NULL,
+        symbol_tokens   TEXT NOT NULL DEFAULT '',
+        wordpiece_count INTEGER NOT NULL CHECK (wordpiece_count > 0 AND wordpiece_count <= 200),
+        embedding       BLOB NOT NULL CHECK (length(embedding) = 1536),
+
+        UNIQUE (parent_id, chunk_index),
+        CHECK ((tier < 3 AND expires_at IS NULL) OR (tier = 3 AND expires_at IS NOT NULL)),
+        CHECK (
+          (tier = 1 AND authority_rank BETWEEN 70 AND 100) OR
+          (tier = 2 AND authority_rank BETWEEN 40 AND 69)  OR
+          (tier = 3 AND authority_rank BETWEEN 1  AND 30)
+        )
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chunks_tier_exp ON rag_chunks (tier, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_chunks_doc ON rag_chunks (doc_id);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+        indexed_text,
+        symbol_tokens,
+        content='rag_chunks',
+        content_rowid='chunk_id',
+        tokenize='unicode61'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS rag_chunks_ai AFTER INSERT ON rag_chunks BEGIN
+        INSERT INTO rag_chunks_fts(rowid, indexed_text, symbol_tokens)
+        VALUES (new.chunk_id, new.indexed_text, new.symbol_tokens);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
+        INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, indexed_text, symbol_tokens)
+        VALUES ('delete', old.chunk_id, old.indexed_text, old.symbol_tokens);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS rag_chunks_au AFTER UPDATE ON rag_chunks BEGIN
+        INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, indexed_text, symbol_tokens)
+        VALUES ('delete', old.chunk_id, old.indexed_text, old.symbol_tokens);
+        INSERT INTO rag_chunks_fts(rowid, indexed_text, symbol_tokens)
+        VALUES (new.chunk_id, new.indexed_text, new.symbol_tokens);
+      END;
+
+      CREATE TABLE IF NOT EXISTS rag_nodes (
+        node_id    TEXT PRIMARY KEY,
+        doc_id     INTEGER NOT NULL REFERENCES rag_documents(doc_id) ON DELETE CASCADE,
+        node_type  TEXT NOT NULL CHECK (node_type IN ('file', 'symbol', 'section', 'skill', 'adr')),
+        label      TEXT NOT NULL,
+        parent_id  INTEGER NULL REFERENCES rag_parents(parent_id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_nodes_doc ON rag_nodes (doc_id);
+
+      CREATE TABLE IF NOT EXISTS rag_edges (
+        source_id  TEXT NOT NULL REFERENCES rag_nodes(node_id) ON DELETE CASCADE,
+        target_id  TEXT NOT NULL,
+        edge_type  TEXT NOT NULL CHECK (edge_type IN ('IMPORTS', 'DEFINES', 'CONTAINS', 'REFERENCES', 'SUPERSEDES', 'REQUIRES_SKILL')),
+        doc_id     INTEGER NOT NULL REFERENCES rag_documents(doc_id) ON DELETE CASCADE,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        PRIMARY KEY (source_id, target_id, edge_type)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_edges_target ON rag_edges (target_id, edge_type);
+      CREATE INDEX IF NOT EXISTS idx_edges_doc ON rag_edges (doc_id);
+    `,
+  },
+];
+
+interface CachedChunkMeta {
+  readonly chunkId: number;
+  readonly parentId: number;
+  readonly docId: number;
+  readonly tier: TrustTier;
+  readonly authorityRank: number;
+  readonly canonicalUri: string;
+  readonly headingPath: string;
+  readonly version: string;
+  readonly indexedText: string;
+  readonly expiresAt: number | null;
+}
+
+export interface SearchFilterOptions {
+  readonly limit?: number;
+  readonly tiers?: readonly TrustTier[];
+  readonly nowMs?: number;
+}
+
+export interface RagStoreStats {
+  readonly documents: number;
+  readonly parents: number;
+  readonly chunks: number;
+  readonly nodes: number;
+  readonly edges: number;
+  readonly tierCounts: Readonly<Record<TrustTier, number>>;
+}
+
+export function l2Normalize(vec: Float32Array): Float32Array {
+  if (vec.length !== EMBED_DIMS) {
+    throw new Error(`Expected ${EMBED_DIMS}-dim vector, got ${vec.length}`);
+  }
+  let sumSq = 0;
+  for (let i = 0; i < EMBED_DIMS; i++) {
+    const v = vec[i];
+    if (!Number.isFinite(v)) {
+      throw new Error(`Non-finite embedding value at index ${i}`);
+    }
+    sumSq += v * v;
+  }
+  const norm = Math.sqrt(sumSq);
+  if (norm === 0) {
+    throw new Error('Cannot normalize zero-norm embedding vector');
+  }
+  if (Math.abs(norm - 1.0) < 1e-4) {
+    return vec;
+  }
+  const out = new Float32Array(EMBED_DIMS);
+  const inv = 1.0 / norm;
+  for (let i = 0; i < EMBED_DIMS; i++) {
+    out[i] = vec[i] * inv;
+  }
+  return out;
+}
+
+function serializeEmbedding(vec: Float32Array): Buffer {
+  const normalized = l2Normalize(vec);
+  const buf = Buffer.allocUnsafe(EMBED_BYTES);
+  new Uint8Array(buf.buffer, buf.byteOffset, EMBED_BYTES).set(
+    new Uint8Array(normalized.buffer, normalized.byteOffset, EMBED_BYTES)
+  );
+  return buf;
+}
+
+function copyAlignedFloat32(blob: Buffer, target: Float32Array, offsetFloats: number): void {
+  if (blob.byteLength !== EMBED_BYTES) {
+    throw new Error(`Corrupt embedding BLOB: expected ${EMBED_BYTES} bytes, got ${blob.byteLength}`);
+  }
+  const destBytes = new Uint8Array(
+    target.buffer,
+    target.byteOffset + offsetFloats * 4,
+    EMBED_BYTES
+  );
+  destBytes.set(new Uint8Array(blob.buffer, blob.byteOffset, EMBED_BYTES));
+}
+
+export function buildFtsMatchQuery(rawQuery: string): string {
+  const tokens = rawQuery
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/i)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) {
+    return '';
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (seen.has(tok)) continue;
+    seen.add(tok);
+    unique.push(tok);
+    if (unique.length >= 24) break;
+  }
+  // Quote every token so FTS5 operators (AND, OR, NOT, NEAR) never cause syntax errors.
+  return unique.map((t) => `"${t}"`).join(' OR ');
+}
+
+export class RagStore {
+  private readonly db: SqliteDatabase;
+  private closed = false;
+
+  private cachedDataVersion = -1;
+  private cachedVectors: Float32Array = new Float32Array(0);
+  private cachedMeta: CachedChunkMeta[] = [];
+
+  constructor(dbPath?: string) {
+    const resolvedPath = dbPath ?? path.join(getAseHome(), 'rag.db');
+    if (resolvedPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    }
+
+    this.db = new BetterSqlite3(resolvedPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('foreign_keys = ON');
+    this.db.pragma('temp_store = MEMORY');
+    this.db.pragma('busy_timeout = 5000');
+
+    this.runMigrations();
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error('RagStore handle is closed');
+    }
+  }
+
+  private runMigrations(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     INTEGER PRIMARY KEY,
+        applied_at  INTEGER NOT NULL
+      );
+    `);
+
+    const appliedRows = this.db
+      .prepare<[], { version: number }>('SELECT version FROM schema_migrations')
+      .all();
+    const applied = new Set(appliedRows.map((r) => r.version));
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      const apply = this.db.transaction(() => {
+        this.db.exec(migration.sql);
+        this.db
+          .prepare<[number, number]>('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+          .run(migration.version, Date.now());
+      });
+      apply();
+    }
+  }
+
+  /**
+   * Verifies that the index's stored embedding pin matches the active model pin.
+   * On mismatch, wipes indexed embeddings/chunks atomically so mixed vector spaces never coexist.
+   */
+  verifyOrInitModelMeta(pin: ModelPinInfo): { reset: boolean } {
+    this.assertOpen();
+    if (pin.dimensions !== EMBED_DIMS) {
+      throw new Error(`Model pin dimensions ${pin.dimensions} !== expected ${EMBED_DIMS}`);
+    }
+
+    interface MetaRow {
+      embed_model_id: string;
+      embed_revision: string;
+      onnx_sha256: string;
+      dimensions: number;
+      max_wordpieces: number;
+    }
+
+    const existing = this.db
+      .prepare<[], MetaRow>(
+        'SELECT embed_model_id, embed_revision, onnx_sha256, dimensions, max_wordpieces FROM rag_index_meta WHERE id = 1'
+      )
+      .get();
+
+    const matches =
+      existing !== undefined &&
+      existing.embed_model_id === pin.modelId &&
+      existing.embed_revision === pin.revision &&
+      existing.onnx_sha256 === pin.onnxSha256 &&
+      existing.dimensions === pin.dimensions &&
+      existing.max_wordpieces === pin.maxWordpieces;
+
+    if (matches) {
+      return { reset: false };
+    }
+
+    const tx = this.db.transaction(() => {
+      if (existing !== undefined) {
+        logger.warn('RagStore', 'Embedding pin changed; clearing rag_documents cascade for clean re-index', {
+          oldModel: existing.embed_model_id,
+          newModel: pin.modelId,
+          oldRev: existing.embed_revision,
+          newRev: pin.revision,
+        });
+        this.db.prepare('DELETE FROM rag_documents').run();
+      }
+      this.db
+        .prepare<[string, string, string, number, number, number]>(
+          `INSERT OR REPLACE INTO rag_index_meta
+           (id, embed_model_id, embed_revision, onnx_sha256, dimensions, max_wordpieces, updated_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(pin.modelId, pin.revision, pin.onnxSha256, pin.dimensions, pin.maxWordpieces, Date.now());
+    });
+
+    tx();
+    this.invalidateVectorCache();
+    return { reset: existing !== undefined };
+  }
+
+  getDocumentHash(tier: TrustTier, canonicalUri: string): string | null {
+    this.assertOpen();
+    const row = this.db
+      .prepare<[TrustTier, string], { content_hash: string }>(
+        'SELECT content_hash FROM rag_documents WHERE tier = ? AND canonical_uri = ?'
+      )
+      .get(tier, canonicalUri);
+    return row ? row.content_hash : null;
+  }
+
+  /**
+   * Atomically replaces a document, its parent sections, child chunks, FTS entries,
+   * and graph nodes/edges. Skips completely if content_hash is unchanged.
+   */
+  upsertDocument(input: DocumentUpsertInput): { docId: number; skipped: boolean; chunkCount: number } {
+    this.assertOpen();
+
+    const existing = this.db
+      .prepare<[TrustTier, string], { doc_id: number; content_hash: string }>(
+        'SELECT doc_id, content_hash FROM rag_documents WHERE tier = ? AND canonical_uri = ?'
+      )
+      .get(input.tier, input.canonicalUri);
+
+    if (existing && existing.content_hash === input.contentHash) {
+      return { docId: existing.doc_id, skipped: true, chunkCount: 0 };
+    }
+
+    let chunkCount = 0;
+
+    const tx = this.db.transaction(() => {
+      if (existing) {
+        this.db.prepare<[number]>('DELETE FROM rag_documents WHERE doc_id = ?').run(existing.doc_id);
+      }
+
+      const docRes = this.db
+        .prepare<[number, number, string, string, string, string, string, string | null, number, number | null]>(
+          `INSERT INTO rag_documents
+           (tier, authority_rank, canonical_uri, source_kind, title, version, content_hash, simhash64, updated_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.tier,
+          input.authorityRank,
+          input.canonicalUri,
+          input.sourceKind,
+          input.title,
+          input.version,
+          input.contentHash,
+          input.simhash64 ?? null,
+          input.updatedAt,
+          input.expiresAt
+        );
+
+      const docId = Number(docRes.lastInsertRowid);
+      const parentIdBySectionKey = new Map<string, number>();
+
+      const insertParent = this.db.prepare<
+        [number, string, string, number, number, number, string]
+      >(
+        `INSERT INTO rag_parents (doc_id, section_key, heading_path, start_line, end_line, token_count, content)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const insertChunk = this.db.prepare<
+        [number, number, number, number, number, string, number | null, string, string, string, string, number, Buffer]
+      >(
+        `INSERT INTO rag_chunks
+         (doc_id, parent_id, chunk_index, tier, authority_rank, version, expires_at,
+          metadata_prefix, body_text, indexed_text, symbol_tokens, wordpiece_count, embedding)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const parent of input.parents) {
+        const pRes = insertParent.run(
+          docId,
+          parent.sectionKey,
+          parent.headingPath,
+          parent.startLine,
+          parent.endLine,
+          parent.tokenCount,
+          parent.content
+        );
+        const parentId = Number(pRes.lastInsertRowid);
+        parentIdBySectionKey.set(parent.sectionKey, parentId);
+
+        for (const child of parent.children) {
+          if (child.wordpieceCount <= 0 || child.wordpieceCount > MAX_CHILD_WORDPIECES) {
+            throw new Error(
+              `Child chunk ${input.canonicalUri}#${parent.sectionKey}[${child.chunkIndex}] violates wordpiece bound: ${child.wordpieceCount}`
+            );
+          }
+          const embBuf = serializeEmbedding(child.embedding);
+          insertChunk.run(
+            docId,
+            parentId,
+            child.chunkIndex,
+            input.tier,
+            input.authorityRank,
+            input.version,
+            input.expiresAt,
+            child.metadataPrefix,
+            child.bodyText,
+            child.indexedText,
+            child.symbolTokens,
+            child.wordpieceCount,
+            embBuf
+          );
+          chunkCount++;
+        }
+      }
+
+      const upsertNode = this.db.prepare<[string, number, string, string, number | null]>(
+        `INSERT OR REPLACE INTO rag_nodes (node_id, doc_id, node_type, label, parent_id)
+         VALUES (?, ?, ?, ?, ?)`
+      );
+
+      for (const node of input.nodes) {
+        const linkedParentId = node.parentSectionKey
+          ? parentIdBySectionKey.get(node.parentSectionKey) ?? null
+          : null;
+        upsertNode.run(node.nodeId, docId, node.nodeType, node.label, linkedParentId);
+      }
+
+      const upsertEdge = this.db.prepare<[string, string, string, number, number]>(
+        `INSERT OR REPLACE INTO rag_edges (source_id, target_id, edge_type, doc_id, weight)
+         VALUES (?, ?, ?, ?, ?)`
+      );
+
+      for (const edge of input.edges) {
+        upsertEdge.run(edge.sourceId, edge.targetId, edge.edgeType, docId, edge.weight ?? 1.0);
+      }
+
+      return docId;
+    });
+
+    const docId = tx();
+    this.invalidateVectorCache();
+    return { docId, skipped: false, chunkCount };
+  }
+
+  deleteDocument(tier: TrustTier, canonicalUri: string): boolean {
+    this.assertOpen();
+    const res = this.db
+      .prepare<[TrustTier, string]>('DELETE FROM rag_documents WHERE tier = ? AND canonical_uri = ?')
+      .run(tier, canonicalUri);
+    if (res.changes > 0) {
+      this.invalidateVectorCache();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Removes any Tier 1 documents whose canonical_uri is absent from activeUris.
+   */
+  tombstoneMissingTier1(activeUris: ReadonlySet<string>): number {
+    this.assertOpen();
+    const existing = this.db
+      .prepare<[], { canonical_uri: string }>('SELECT canonical_uri FROM rag_documents WHERE tier = 1')
+      .all();
+
+    let deleted = 0;
+    const delStmt = this.db.prepare<[string]>(
+      'DELETE FROM rag_documents WHERE tier = 1 AND canonical_uri = ?'
+    );
+    const tx = this.db.transaction(() => {
+      for (const row of existing) {
+        if (!activeUris.has(row.canonical_uri)) {
+          deleted += delStmt.run(row.canonical_uri).changes;
+        }
+      }
+    });
+    tx();
+    if (deleted > 0) {
+      this.invalidateVectorCache();
+    }
+    return deleted;
+  }
+
+  purgeExpiredTier3(nowMs: number = Date.now()): number {
+    this.assertOpen();
+    const res = this.db
+      .prepare<[number]>('DELETE FROM rag_documents WHERE tier = 3 AND expires_at <= ?')
+      .run(nowMs);
+    if (res.changes > 0) {
+      this.invalidateVectorCache();
+    }
+    return res.changes;
+  }
+
+  invalidateVectorCache(): void {
+    this.cachedDataVersion = -1;
+    this.cachedVectors = new Float32Array(0);
+    this.cachedMeta = [];
+  }
+
+  private ensureVectorCache(nowMs: number): void {
+    const version = Number(this.db.pragma('data_version', { simple: true }));
+    if (this.cachedDataVersion === version && this.cachedMeta.length > 0) {
+      return;
+    }
+
+    interface CacheRow {
+      chunk_id: number;
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      heading_path: string;
+      version: string;
+      indexed_text: string;
+      expires_at: number | null;
+      embedding: Buffer;
+    }
+
+    const rows = this.db
+      .prepare<[number], CacheRow>(
+        `SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
+                d.canonical_uri, p.heading_path, c.version, c.indexed_text,
+                c.expires_at, c.embedding
+         FROM rag_chunks c
+         JOIN rag_documents d ON d.doc_id = c.doc_id
+         JOIN rag_parents p ON p.parent_id = c.parent_id
+         WHERE c.expires_at IS NULL OR c.expires_at > ?
+         ORDER BY c.chunk_id ASC`
+      )
+      .all(nowMs);
+
+    const vectors = new Float32Array(rows.length * EMBED_DIMS);
+    const meta: CachedChunkMeta[] = new Array(rows.length);
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      copyAlignedFloat32(r.embedding, vectors, i * EMBED_DIMS);
+      meta[i] = {
+        chunkId: r.chunk_id,
+        parentId: r.parent_id,
+        docId: r.doc_id,
+        tier: r.tier,
+        authorityRank: r.authority_rank,
+        canonicalUri: r.canonical_uri,
+        headingPath: r.heading_path,
+        version: r.version,
+        indexedText: r.indexed_text,
+        expiresAt: r.expires_at,
+      };
+    }
+
+    this.cachedVectors = vectors;
+    this.cachedMeta = meta;
+    this.cachedDataVersion = version;
+  }
+
+  /**
+   * Exact O(N * D) brute-force cosine similarity over normalized Float32Array vectors.
+   * Checks PRAGMA data_version before serving to stay consistent across connections.
+   */
+  searchDense(queryVec: Float32Array, options: SearchFilterOptions = {}): VectorSearchHit[] {
+    this.assertOpen();
+    const nowMs = options.nowMs ?? Date.now();
+    const limit = Math.max(1, options.limit ?? 50);
+    const tierFilter = options.tiers && options.tiers.length > 0 ? new Set(options.tiers) : null;
+
+    const qNorm = l2Normalize(queryVec);
+    this.ensureVectorCache(nowMs);
+
+    const count = this.cachedMeta.length;
+    if (count === 0) return [];
+
+    const scored: VectorSearchHit[] = [];
+    const vecs = this.cachedVectors;
+
+    for (let i = 0; i < count; i++) {
+      const m = this.cachedMeta[i];
+      if (m.expiresAt !== null && m.expiresAt <= nowMs) continue;
+      if (tierFilter && !tierFilter.has(m.tier)) continue;
+
+      const base = i * EMBED_DIMS;
+      let dot = 0;
+      for (let d = 0; d < EMBED_DIMS; d++) {
+        dot += qNorm[d] * vecs[base + d];
+      }
+
+      scored.push({
+        chunkId: m.chunkId,
+        parentId: m.parentId,
+        docId: m.docId,
+        tier: m.tier,
+        authorityRank: m.authorityRank,
+        canonicalUri: m.canonicalUri,
+        headingPath: m.headingPath,
+        version: m.version,
+        indexedText: m.indexedText,
+        score: dot,
+      });
+    }
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.authorityRank - a.authorityRank ||
+        a.chunkId - b.chunkId
+    );
+
+    return scored.slice(0, limit);
+  }
+
+  searchBm25(queryText: string, options: SearchFilterOptions = {}): Bm25SearchHit[] {
+    this.assertOpen();
+    const matchExpr = buildFtsMatchQuery(queryText);
+    if (!matchExpr) return [];
+
+    const nowMs = options.nowMs ?? Date.now();
+    const limit = Math.max(1, options.limit ?? 50);
+    const tierFilter = options.tiers && options.tiers.length > 0 ? new Set(options.tiers) : null;
+
+    interface Bm25Row {
+      chunk_id: number;
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      heading_path: string;
+      version: string;
+      indexed_text: string;
+      raw_bm25: number;
+    }
+
+    // FTS5 bm25() returns negative scores where more-negative means better match.
+    const rows = this.db
+      .prepare<[string, number, number], Bm25Row>(
+        `SELECT c.chunk_id, c.parent_id, c.doc_id, c.tier, c.authority_rank,
+                d.canonical_uri, p.heading_path, c.version, c.indexed_text,
+                bm25(rag_chunks_fts, 1.0, 2.0) AS raw_bm25
+         FROM rag_chunks_fts
+         JOIN rag_chunks c ON c.chunk_id = rag_chunks_fts.rowid
+         JOIN rag_documents d ON d.doc_id = c.doc_id
+         JOIN rag_parents p ON p.parent_id = c.parent_id
+         WHERE rag_chunks_fts MATCH ?
+           AND (c.expires_at IS NULL OR c.expires_at > ?)
+         ORDER BY raw_bm25 ASC, c.authority_rank DESC, c.chunk_id ASC
+         LIMIT ?`
+      )
+      .all(matchExpr, nowMs, limit * 2);
+
+    const out: Bm25SearchHit[] = [];
+    for (const r of rows) {
+      if (tierFilter && !tierFilter.has(r.tier)) continue;
+      out.push({
+        chunkId: r.chunk_id,
+        parentId: r.parent_id,
+        docId: r.doc_id,
+        tier: r.tier,
+        authorityRank: r.authority_rank,
+        canonicalUri: r.canonical_uri,
+        headingPath: r.heading_path,
+        version: r.version,
+        indexedText: r.indexed_text,
+        bm25Score: -r.raw_bm25,
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  getGraphNeighbors(seedNodeIds: readonly string[], maxHops = 1): GraphNeighbor[] {
+    this.assertOpen();
+    if (seedNodeIds.length === 0 || maxHops <= 0) return [];
+
+    const clampedHops = Math.min(2, Math.max(1, maxHops));
+    const visited = new Set<string>(seedNodeIds);
+    let frontier = [...seedNodeIds];
+    const results: GraphNeighbor[] = [];
+    const seenEdges = new Set<string>();
+
+    const outStmt = this.db.prepare<
+      [string],
+      { source_id: string; target_id: string; edge_type: EdgeType; weight: number; doc_id: number; parent_id: number | null }
+    >(
+      `SELECT e.source_id, e.target_id, e.edge_type, e.weight, e.doc_id, n.parent_id
+       FROM rag_edges e
+       LEFT JOIN rag_nodes n ON n.node_id = e.target_id
+       WHERE e.source_id = ?`
+    );
+
+    const inStmt = this.db.prepare<
+      [string],
+      { source_id: string; target_id: string; edge_type: EdgeType; weight: number; doc_id: number; parent_id: number | null }
+    >(
+      `SELECT e.source_id, e.target_id, e.edge_type, e.weight, e.doc_id, n.parent_id
+       FROM rag_edges e
+       LEFT JOIN rag_nodes n ON n.node_id = e.source_id
+       WHERE e.target_id = ?`
+    );
+
+    for (let depth = 1; depth <= clampedHops; depth++) {
+      const nextFrontier: string[] = [];
+      for (const nodeId of frontier) {
+        const edges = [...outStmt.all(nodeId), ...inStmt.all(nodeId)];
+        for (const e of edges) {
+          const edgeKey = `${e.source_id}|${e.target_id}|${e.edge_type}`;
+          if (!seenEdges.has(edgeKey)) {
+            seenEdges.add(edgeKey);
+            results.push({
+              sourceId: e.source_id,
+              targetId: e.target_id,
+              edgeType: e.edge_type,
+              depth,
+              weight: e.weight,
+              docId: e.doc_id,
+              parentId: e.parent_id,
+            });
+          }
+          const neighbor = e.source_id === nodeId ? e.target_id : e.source_id;
+          if (!visited.has(neighbor)) {
+            visited.add(neighbor);
+            nextFrontier.push(neighbor);
+          }
+        }
+      }
+      frontier = nextFrontier;
+      if (frontier.length === 0) break;
+    }
+
+    return results;
+  }
+
+  getParentsByIds(parentIds: readonly number[]): ParentRecord[] {
+    this.assertOpen();
+    if (parentIds.length === 0) return [];
+
+    const placeholders = parentIds.map(() => '?').join(', ');
+    interface Row {
+      parent_id: number;
+      doc_id: number;
+      tier: TrustTier;
+      authority_rank: number;
+      canonical_uri: string;
+      source_kind: SourceKind;
+      version: string;
+      section_key: string;
+      heading_path: string;
+      start_line: number;
+      end_line: number;
+      token_count: number;
+      content: string;
+    }
+
+    const rows = this.db
+      .prepare<number[], Row>(
+        `SELECT p.parent_id, p.doc_id, d.tier, d.authority_rank, d.canonical_uri,
+                d.source_kind, d.version, p.section_key, p.heading_path,
+                p.start_line, p.end_line, p.token_count, p.content
+         FROM rag_parents p
+         JOIN rag_documents d ON d.doc_id = p.doc_id
+         WHERE p.parent_id IN (${placeholders})`
+      )
+      .all(...parentIds);
+
+    return rows.map((r) => ({
+      parentId: r.parent_id,
+      docId: r.doc_id,
+      tier: r.tier,
+      authorityRank: r.authority_rank,
+      canonicalUri: r.canonical_uri,
+      sourceKind: r.source_kind,
+      version: r.version,
+      sectionKey: r.section_key,
+      headingPath: r.heading_path,
+      startLine: r.start_line,
+      endLine: r.end_line,
+      tokenCount: r.token_count,
+      content: r.content,
+    }));
+  }
+
+  rebuildFts(): void {
+    this.assertOpen();
+    this.db.exec(`INSERT INTO rag_chunks_fts(rag_chunks_fts) VALUES('rebuild');`);
+  }
+
+  getStats(): RagStoreStats {
+    this.assertOpen();
+    const countOf = (table: string): number =>
+      this.db.prepare<[], { c: number }>(`SELECT COUNT(*) AS c FROM ${table}`).get()?.c ?? 0;
+
+    const tierRows = this.db
+      .prepare<[], { tier: TrustTier; c: number }>('SELECT tier, COUNT(*) AS c FROM rag_documents GROUP BY tier')
+      .all();
+
+    const tierCounts: Record<TrustTier, number> = { 1: 0, 2: 0, 3: 0 };
+    for (const r of tierRows) {
+      tierCounts[r.tier] = r.c;
+    }
+
+    return {
+      documents: countOf('rag_documents'),
+      parents: countOf('rag_parents'),
+      chunks: countOf('rag_chunks'),
+      nodes: countOf('rag_nodes'),
+      edges: countOf('rag_edges'),
+      tierCounts,
+    };
+  }
+
+  /** Expose raw SQL handle strictly for deterministic schema/invariant verification in tests. */
+  get rawDb(): SqliteDatabase {
+    this.assertOpen();
+    return this.db;
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.invalidateVectorCache();
+      this.db.close();
+      this.closed = true;
+    }
+  }
+}
