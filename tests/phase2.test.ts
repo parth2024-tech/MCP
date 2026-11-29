@@ -297,10 +297,10 @@ describe('ASE MCP Server Phase 2 Upgrades', () => {
         });
 
         expect(diffRes.write_session_id).toBe(sessionId);
-        expect(diffRes.stages).toHaveLength(5);
+        expect(diffRes.stages).toHaveLength(1);
         expect(diffRes.stages[0].loop_number).toBe(1);
-        expect(diffRes.stages[0].before).toBeDefined();
-        expect(diffRes.stages[0].after).toBeDefined();
+        expect(diffRes.stages[0].before).toBe('new text');
+        expect(diffRes.stages[0].after).toBe('new text\n');
       } finally {
         try { await fs.unlink(testFile); } catch(e) {}
       }

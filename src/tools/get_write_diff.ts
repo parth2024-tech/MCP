@@ -15,9 +15,12 @@ export default class GetWriteDiffTool extends BaseTool<any> {
     const db = dbManager.getDB();
     const redis = await dbManager.getRedisClient();
 
-    // Try fetching from Redis first
+    // Try fetching from Redis first when available
     const loops: any[] = [];
-    const codeKeys = await redis.keys(`ase:code_loops:${write_session_id}:*`);
+    let codeKeys: string[] = [];
+    if (typeof dbManager.isRedisAvailable === 'function' && dbManager.isRedisAvailable()) {
+      codeKeys = await redis.keys(`ase:code_loops:${write_session_id}:*`);
+    }
     if (codeKeys.length > 0) {
       for (const key of codeKeys) {
         const data = await redis.get(key);

@@ -43,23 +43,32 @@
  */
 
 const Database = require('better-sqlite3');
+const fs = require('fs');
 const path = require('path');
+const { getAseHome } = require('../utils/ase-home');
 
 let db = null;
 let currentDbPath = null;
 
 function getDb(providedDbPath) {
-  const dbPath = providedDbPath || process.env.ASE_ORCHESTRATION_DB
-    || path.join(__dirname, 'orchestration.db');
+  const defaultDbPath = path.join(getAseHome(), 'orchestration.db');
+  const dbPath = providedDbPath || process.env.ASE_ORCHESTRATION_DB || defaultDbPath;
 
   if (!db || currentDbPath !== dbPath) {
     if (db) {
       try { db.close(); } catch (e) {}
     }
+    if (dbPath !== ':memory:') {
+      const dir = path.dirname(dbPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+    }
     db = new Database(dbPath);
     currentDbPath = dbPath;
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
+    db.pragma('busy_timeout = 5000');
     db.pragma('foreign_keys = ON');
   }
   return db;
@@ -271,24 +280,28 @@ function handleClaimTaskWriteback(d, { taskId, agentId, now, timeoutAt }) {
   return { ok: true };
 }
 
+function executeOnDb(d, type, payload) {
+  switch (type) {
+    case 'createTask':         return handleCreateTask(d, payload);
+    case 'writeMemory':        return handleWriteMemory(d, payload);
+    case 'completeTask':       return handleCompleteTask(d, payload);
+    case 'runTaskLoop':        return handleRunTaskLoop(d, payload);
+    case 'recordCodeLoop':     return handleRecordCodeLoop(d, payload);
+    case 'claimTaskWriteback': return handleClaimTaskWriteback(d, payload);
+    default:
+      throw new Error(`orchestration-worker: unknown task type "${type}"`);
+  }
+}
+
 // ─────────────────────────────────────────────────────────────
 // Piscina dispatch
 // ─────────────────────────────────────────────────────────────
-module.exports = (task) => {
+const workerEntry = (task) => {
   const { type, dbPath, payload } = task;
   const d = getDb(dbPath);
 
   try {
-    switch (type) {
-      case 'createTask':         return handleCreateTask(d, payload);
-      case 'writeMemory':        return handleWriteMemory(d, payload);
-      case 'completeTask':       return handleCompleteTask(d, payload);
-      case 'runTaskLoop':        return handleRunTaskLoop(d, payload);
-      case 'recordCodeLoop':     return handleRecordCodeLoop(d, payload);
-      case 'claimTaskWriteback': return handleClaimTaskWriteback(d, payload);
-      default:
-        throw new Error(`orchestration-worker: unknown task type "${type}"`);
-    }
+    return executeOnDb(d, type, payload);
   } catch (err) {
     const errorObj = new Error(`${err.message} (dbPath: ${currentDbPath}, env: ${process.env.ASE_ORCHESTRATION_DB})`);
     errorObj.stack = err.stack;
@@ -298,3 +311,6 @@ module.exports = (task) => {
     throw errorObj;
   }
 };
+
+workerEntry.executeOnDb = executeOnDb;
+module.exports = workerEntry;

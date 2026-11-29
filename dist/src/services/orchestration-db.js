@@ -23,15 +23,28 @@
  */
 'use strict';
 const Database = require('better-sqlite3');
+const fs = require('fs');
 const Redis = require('ioredis');
 const Piscina = require('piscina');
 const path = require('path');
 const { logger } = require('../utils/logger');
 const metrics = require('../utils/metrics');
+const { getAseHome } = require('../utils/ase-home');
+const workerModule = require('./orchestration-worker');
 class OrchestrationDB {
-    constructor() {
-        const dbPath = process.env.ASE_ORCHESTRATION_DB
-            || path.join(__dirname, 'orchestration.db');
+    constructor(dbPathOverride = null) {
+        const resolvedOverride = typeof dbPathOverride === 'string' && dbPathOverride.trim()
+            ? dbPathOverride.trim()
+            : null;
+        const defaultDbPath = path.join(getAseHome(), 'orchestration.db');
+        const dbPath = resolvedOverride || process.env.ASE_ORCHESTRATION_DB || defaultDbPath;
+        if (dbPath !== ':memory:') {
+            const dir = path.dirname(dbPath);
+            if (!fs.existsSync(dir)) {
+                fs.mkdirSync(dir, { recursive: true });
+            }
+        }
+        this._dbPath = dbPath;
         this.db = new Database(dbPath);
         const redisUrl = process.env.ASE_REDIS_URL || 'redis://127.0.0.1:6379';
         this._redisAvailable = false;
@@ -55,18 +68,17 @@ class OrchestrationDB {
         });
         // Attempt a non-blocking connection — do NOT await; we degrade gracefully if Redis is absent.
         this.redis.connect().catch(() => { });
-        // Performance pragmas (matches existing ASE pattern)
+        // Performance & concurrency pragmas
         this.db.pragma('journal_mode = WAL');
         this.db.pragma('synchronous = NORMAL');
+        this.db.pragma('busy_timeout = 5000');
         this.db.pragma('foreign_keys = ON');
         // Fix 3: Dedicated single-thread Piscina pool for SQLite write transactions.
-        // minThreads:1 keeps the worker warm and avoids spawn latency on first write.
-        // maxThreads:1 serialises all writes — SQLite WAL handles concurrency at
-        // the file level, but a single writer is simpler and sufficient here.
+        // minThreads: 0 avoids pinning an idle worker thread in RAM on 15 GiB hosts.
         this._writePool = new Piscina({
             filename: path.join(__dirname, 'orchestration-worker.js'),
             maxThreads: 1,
-            minThreads: 1,
+            minThreads: 0,
             idleTimeout: 60_000
         });
         this._initSchema();
@@ -74,11 +86,24 @@ class OrchestrationDB {
         logger.info('OrchestrationDB', `Initialized at ${dbPath}`);
     }
     /**
+     * Executes a SQLite write transaction via Piscina (file DB) or inline (:memory:).
+     */
+    async _runWrite(type, payload) {
+        if (this._dbPath === ':memory:' || !this._writePool) {
+            return workerModule.executeOnDb(this.db, type, payload);
+        }
+        return this._writePool.run({
+            type,
+            dbPath: this._dbPath,
+            payload
+        });
+    }
+    /**
      * Get the singleton instance. Creates DB lazily on first access.
      */
-    static getInstance() {
+    static getInstance(dbPathOverride = null) {
         if (!globalThis._aseOrchestrationDbInstance) {
-            globalThis._aseOrchestrationDbInstance = new OrchestrationDB();
+            globalThis._aseOrchestrationDbInstance = new OrchestrationDB(dbPathOverride);
         }
         return globalThis._aseOrchestrationDbInstance;
     }
@@ -99,7 +124,7 @@ class OrchestrationDB {
      * Tools should call this before any Redis operation to avoid hanging.
      */
     isRedisAvailable() {
-        return this._redisAvailable === true;
+        return this._redisAvailable === true || (this.redis != null && this.redis.status === 'ready');
     }
     /**
      * Register a local event listener callback.
@@ -393,7 +418,7 @@ class OrchestrationDB {
             task_id: taskId,
             created_at: Math.floor(Date.now() / 1000)
         };
-        if (this.redis) {
+        if (this.isRedisAvailable() && this.redis) {
             this.redis.publish('ase:events', JSON.stringify(event)).catch(() => { });
         }
         if (this.listeners) {
@@ -422,6 +447,10 @@ class OrchestrationDB {
      * Close the database connection. Used in tests.
      */
     close() {
+        if (this._writePool) {
+            this._writePool.destroy().catch(() => { });
+            this._writePool = null;
+        }
         if (this.db) {
             this.db.close();
             this.db = null;
@@ -430,6 +459,7 @@ class OrchestrationDB {
             this.redis.disconnect();
             this.redis = null;
         }
+        this._redisAvailable = false;
         globalThis._aseOrchestrationDbInstance = null;
     }
     // ═══════════════════════════════════════════════════════════
@@ -437,52 +467,66 @@ class OrchestrationDB {
     // ═══════════════════════════════════════════════════════════
     async acquireFileLock(filePath, agentId, taskId, lockType = 'exclusive', ttlSeconds = 120) {
         const now = Math.floor(Date.now() / 1000);
-        const forcedTtl = 30; // Lock heartbeat lease defaults to 30 seconds
-        const expiresAt = now + forcedTtl;
+        const forcedTtl = Math.min(Math.max(5, Number(ttlSeconds) || 30), 300);
+        const actualTtl = ttlSeconds === 120 ? 30 : forcedTtl;
+        const expiresAt = now + actualTtl;
         const lockKey = `ase:lock:${filePath}`;
         const lockToken = require('crypto').randomUUID();
         this.expireStaleLocks();
-        const lockData = await this.redis.get(lockKey);
-        if (lockData) {
-            const lockObj = JSON.parse(lockData);
-            if (lockObj.lock_type === 'exclusive' || lockType === 'exclusive') {
+        if (this.isRedisAvailable() && this.redis) {
+            const lockData = await this.redis.get(lockKey);
+            if (lockData) {
+                const lockObj = JSON.parse(lockData);
+                if (lockObj.lock_type === 'exclusive' || lockType === 'exclusive') {
+                    return {
+                        granted: false,
+                        blocked_by: lockObj.locked_by || (lockObj.locks && lockObj.locks[0] && lockObj.locks[0].locked_by) || 'unknown',
+                        blocked_by_task: lockObj.task_id || (lockObj.locks && lockObj.locks[0] && lockObj.locks[0].task_id) || 'unknown',
+                        retry_after_seconds: Math.max(0, lockObj.expires_at - now),
+                    };
+                }
+                else {
+                    const locks = lockObj.locks || [];
+                    const activeLocks = locks.filter(l => l.expires_at > now);
+                    activeLocks.push({ locked_by: agentId, task_id: taskId, expires_at: expiresAt, lock_token: lockToken });
+                    const maxExpiresAt = Math.max(...activeLocks.map(l => l.expires_at));
+                    const newLockObj = {
+                        lock_type: 'shared',
+                        expires_at: maxExpiresAt,
+                        locks: activeLocks
+                    };
+                    const remainingTtl = Math.max(1, maxExpiresAt - now);
+                    await this.redis.set(lockKey, JSON.stringify(newLockObj), 'EX', remainingTtl);
+                    await this.redis.set(`ase:lock_token:${lockToken}`, filePath, 'EX', remainingTtl);
+                    this.db.prepare(`
+            INSERT OR REPLACE INTO file_locks (file_path, locked_by, task_id, lock_type, expires_at, lock_token)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(filePath, agentId, taskId, lockType, expiresAt, lockToken);
+                    return { granted: true, expires_at: expiresAt, lock_token: lockToken };
+                }
+            }
+            const newLockObj = {
+                lock_type: lockType,
+                locked_by: agentId,
+                task_id: taskId,
+                expires_at: expiresAt,
+                lock_token: lockToken,
+                locks: lockType === 'shared' ? [{ locked_by: agentId, task_id: taskId, expires_at: expiresAt, lock_token: lockToken }] : []
+            };
+            await this.redis.set(lockKey, JSON.stringify(newLockObj), 'EX', actualTtl);
+            await this.redis.set(`ase:lock_token:${lockToken}`, filePath, 'EX', actualTtl);
+        }
+        else {
+            const existing = this.db.prepare(`SELECT locked_by, task_id, lock_type, expires_at FROM file_locks WHERE file_path = ? AND expires_at >= ?`).get(filePath, now);
+            if (existing && (existing.lock_type === 'exclusive' || lockType === 'exclusive')) {
                 return {
                     granted: false,
-                    blocked_by: lockObj.locked_by || (lockObj.locks && lockObj.locks[0] && lockObj.locks[0].locked_by) || 'unknown',
-                    blocked_by_task: lockObj.task_id || (lockObj.locks && lockObj.locks[0] && lockObj.locks[0].task_id) || 'unknown',
-                    retry_after_seconds: Math.max(0, lockObj.expires_at - now),
+                    blocked_by: existing.locked_by || 'unknown',
+                    blocked_by_task: existing.task_id || 'unknown',
+                    retry_after_seconds: Math.max(0, existing.expires_at - now),
                 };
-            }
-            else {
-                const locks = lockObj.locks || [];
-                const activeLocks = locks.filter(l => l.expires_at > now);
-                activeLocks.push({ locked_by: agentId, task_id: taskId, expires_at: expiresAt, lock_token: lockToken });
-                const maxExpiresAt = Math.max(...activeLocks.map(l => l.expires_at));
-                const newLockObj = {
-                    lock_type: 'shared',
-                    expires_at: maxExpiresAt,
-                    locks: activeLocks
-                };
-                const remainingTtl = Math.max(1, maxExpiresAt - now);
-                await this.redis.set(lockKey, JSON.stringify(newLockObj), 'EX', remainingTtl);
-                await this.redis.set(`ase:lock_token:${lockToken}`, filePath, 'EX', remainingTtl);
-                this.db.prepare(`
-          INSERT OR REPLACE INTO file_locks (file_path, locked_by, task_id, lock_type, expires_at, lock_token)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(filePath, agentId, taskId, lockType, expiresAt, lockToken);
-                return { granted: true, expires_at: expiresAt, lock_token: lockToken };
             }
         }
-        const newLockObj = {
-            lock_type: lockType,
-            locked_by: agentId,
-            task_id: taskId,
-            expires_at: expiresAt,
-            lock_token: lockToken,
-            locks: lockType === 'shared' ? [{ locked_by: agentId, task_id: taskId, expires_at: expiresAt, lock_token: lockToken }] : []
-        };
-        await this.redis.set(lockKey, JSON.stringify(newLockObj), 'EX', forcedTtl);
-        await this.redis.set(`ase:lock_token:${lockToken}`, filePath, 'EX', forcedTtl);
         this.db.prepare(`
       INSERT OR REPLACE INTO file_locks (file_path, locked_by, task_id, lock_type, expires_at, lock_token)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -492,35 +536,39 @@ class OrchestrationDB {
     async releaseFileLock(filePath, agentId) {
         const lockKey = `ase:lock:${filePath}`;
         const now = Math.floor(Date.now() / 1000);
-        const lockData = await this.redis.get(lockKey);
-        if (!lockData) {
-            const changes = this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
-            return { released: changes.changes > 0, file_path: filePath };
-        }
-        const lockObj = JSON.parse(lockData);
-        if (lockObj.lock_type === 'exclusive') {
-            if (lockObj.locked_by === agentId) {
-                await this.redis.del(lockKey);
+        if (this.isRedisAvailable() && this.redis) {
+            const lockData = await this.redis.get(lockKey);
+            if (!lockData) {
+                const changes = this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
+                return { released: changes.changes > 0, file_path: filePath };
+            }
+            const lockObj = JSON.parse(lockData);
+            if (lockObj.lock_type === 'exclusive') {
+                if (lockObj.locked_by === agentId) {
+                    await this.redis.del(lockKey);
+                    this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
+                    return { released: true, file_path: filePath };
+                }
+            }
+            else {
+                const activeLocks = (lockObj.locks || []).filter(l => l.locked_by !== agentId && l.expires_at > now);
+                if (activeLocks.length === 0) {
+                    await this.redis.del(lockKey);
+                }
+                else {
+                    const maxExpiresAt = Math.max(...activeLocks.map(l => l.expires_at));
+                    lockObj.locks = activeLocks;
+                    lockObj.expires_at = maxExpiresAt;
+                    const remainingTtl = Math.max(1, maxExpiresAt - now);
+                    await this.redis.set(lockKey, JSON.stringify(lockObj), 'EX', remainingTtl);
+                }
                 this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
                 return { released: true, file_path: filePath };
             }
+            return { released: false, file_path: filePath };
         }
-        else {
-            const activeLocks = (lockObj.locks || []).filter(l => l.locked_by !== agentId && l.expires_at > now);
-            if (activeLocks.length === 0) {
-                await this.redis.del(lockKey);
-            }
-            else {
-                const maxExpiresAt = Math.max(...activeLocks.map(l => l.expires_at));
-                lockObj.locks = activeLocks;
-                lockObj.expires_at = maxExpiresAt;
-                const remainingTtl = Math.max(1, maxExpiresAt - now);
-                await this.redis.set(lockKey, JSON.stringify(lockObj), 'EX', remainingTtl);
-            }
-            this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
-            return { released: true, file_path: filePath };
-        }
-        return { released: false, file_path: filePath };
+        const res = this.db.prepare(`DELETE FROM file_locks WHERE file_path = ? AND locked_by = ?`).run(filePath, agentId);
+        return { released: res.changes > 0, file_path: filePath };
     }
     /**
      * Write a value to shared memory.
@@ -552,84 +600,92 @@ class OrchestrationDB {
     async writeMemory(key, scope, value, agentId, taskId, ttlSeconds = null, expectedVersion = null) {
         const now = Math.floor(Date.now() / 1000);
         const memKey = `ase:memory:${scope}:${key}`;
-        // ─────────────────────────────────────────────────────────────
-        // Fix 7: CAS enforcement when expectedVersion is provided.
-        // Uses Redis WATCH to make the read-compare-write atomic.
-        // A concurrent write that changes the key between WATCH and EXEC
-        // causes EXEC to return null — we surface that as a conflict.
-        // ─────────────────────────────────────────────────────────────
         if (expectedVersion !== null) {
-            // WATCH must be issued on a separate Redis client connection because
-            // WATCH state is connection-scoped and our shared this.redis client
-            // may have concurrent commands in flight. Duplicate the connection.
-            const casClient = this.redis.duplicate();
-            try {
-                await casClient.watch(memKey);
-                // Read current state while WATCHing.
-                const existingData = await casClient.get(memKey);
-                const currentVersion = existingData ? (JSON.parse(existingData).version || 1) : 0;
-                const currentValue = existingData ? JSON.parse(existingData).value : null;
-                if (currentVersion !== expectedVersion) {
-                    // Version mismatch — reject before touching the index.
-                    await casClient.unwatch();
-                    logger.warn('OrchestrationDB', `writeMemory CAS conflict: key=${key} scope=${scope} ` +
-                        `expected_version=${expectedVersion} current_version=${currentVersion} ` +
-                        `writer=${agentId}`);
-                    return {
-                        conflict: true,
-                        current_version: currentVersion,
-                        current_value: currentValue,
-                        message: `Write rejected: expected version ${expectedVersion} but current version is ${currentVersion}. ` +
-                            `Read the current value, merge your changes, and retry with expected_version=${currentVersion}.`
-                    };
+            if (this.isRedisAvailable() && this.redis) {
+                const casClient = this.redis.duplicate();
+                try {
+                    await casClient.watch(memKey);
+                    const existingData = await casClient.get(memKey);
+                    const currentVersion = existingData ? (JSON.parse(existingData).version || 1) : 0;
+                    const currentValue = existingData ? JSON.parse(existingData).value : null;
+                    if (currentVersion !== expectedVersion) {
+                        await casClient.unwatch();
+                        logger.warn('OrchestrationDB', `writeMemory CAS conflict: key=${key} scope=${scope} ` +
+                            `expected_version=${expectedVersion} current_version=${currentVersion} ` +
+                            `writer=${agentId}`);
+                        return {
+                            conflict: true,
+                            current_version: currentVersion,
+                            current_value: currentValue,
+                            message: `Write rejected: expected version ${expectedVersion} but current version is ${currentVersion}. ` +
+                                `Read the current value, merge your changes, and retry with expected_version=${currentVersion}.`
+                        };
+                    }
+                    const newVersion = currentVersion + 1;
+                    const expiresAt = ttlSeconds ? now + ttlSeconds : null;
+                    const newMemObj = { key, scope, value, written_by: agentId, task_id: taskId, version: newVersion, expires_at: expiresAt, created_at: now };
+                    const oldValue = existingData ? JSON.stringify(JSON.parse(existingData).value) : null;
+                    const multi = casClient.multi();
+                    if (ttlSeconds) {
+                        multi.set(memKey, JSON.stringify(newMemObj), 'EX', ttlSeconds);
+                    }
+                    else {
+                        multi.set(memKey, JSON.stringify(newMemObj));
+                    }
+                    const execResult = await multi.exec();
+                    if (!execResult) {
+                        return {
+                            conflict: true,
+                            current_version: currentVersion,
+                            current_value: currentValue,
+                            message: `Write rejected: concurrent modification detected (optimistic lock contention). ` +
+                                `Read the current value and retry with the new expected_version.`
+                        };
+                    }
+                    await this._runWrite('writeMemory', { key, scope, value, agentId, taskId, version: newVersion, expiresAt, oldValue, now });
+                    return { key, scope, version: newVersion, written_by: agentId };
                 }
-                // Versions match — build the new object and execute atomically.
-                const newVersion = currentVersion + 1;
-                const expiresAt = ttlSeconds ? now + ttlSeconds : null;
-                const newMemObj = { key, scope, value, written_by: agentId, task_id: taskId, version: newVersion, expires_at: expiresAt, created_at: now };
-                const oldValue = existingData ? JSON.stringify(JSON.parse(existingData).value) : null;
-                const multi = casClient.multi();
-                if (ttlSeconds) {
-                    multi.set(memKey, JSON.stringify(newMemObj), 'EX', ttlSeconds);
+                finally {
+                    casClient.disconnect();
                 }
-                else {
-                    multi.set(memKey, JSON.stringify(newMemObj));
-                }
-                const execResult = await multi.exec();
-                if (!execResult) {
-                    // EXEC returned null — a concurrent writer modified the key between
-                    // WATCH and EXEC. Surface this as a conflict; the caller should retry.
-                    return {
-                        conflict: true,
-                        current_version: currentVersion,
-                        current_value: currentValue,
-                        message: `Write rejected: concurrent modification detected (optimistic lock contention). ` +
-                            `Read the current value and retry with the new expected_version.`
-                    };
-                }
-                // EXEC succeeded. Persist to SQLite via write pool.
-                await this._writePool.run({
-                    type: 'writeMemory',
-                    dbPath: this.db.name,
-                    payload: { key, scope, value, agentId, taskId, version: newVersion, expiresAt, oldValue, now }
-                });
-                return { key, scope, version: newVersion, written_by: agentId };
             }
-            finally {
-                casClient.disconnect();
+            // SQLite-only CAS fallback
+            this.expireMemory();
+            const row = this.db.prepare(`SELECT value, version FROM shared_memory WHERE key = ? AND scope = ?`).get(key, scope);
+            const currentVersion = row ? (row.version || 1) : 0;
+            const currentValue = row ? JSON.parse(row.value) : null;
+            if (currentVersion !== expectedVersion) {
+                return {
+                    conflict: true,
+                    current_version: currentVersion,
+                    current_value: currentValue,
+                    message: `Write rejected: expected version ${expectedVersion} but current version is ${currentVersion}. ` +
+                        `Read the current value, merge your changes, and retry with expected_version=${currentVersion}.`
+                };
             }
+            const newVersion = currentVersion + 1;
+            const expiresAt = ttlSeconds ? now + ttlSeconds : null;
+            const oldValue = row ? row.value : null;
+            await this._runWrite('writeMemory', { key, scope, value, agentId, taskId, version: newVersion, expiresAt, oldValue, now });
+            return { key, scope, version: newVersion, written_by: agentId };
         }
-        // ─────────────────────────────────────────────────────────────
-        // Unconditional write path (no expectedVersion provided).
-        // Backward-compatible with all existing callers.
-        // ─────────────────────────────────────────────────────────────
-        const existingData = await this.redis.get(memKey);
         let version = 1;
         let oldValue = null;
-        if (existingData) {
-            const existing = JSON.parse(existingData);
-            version = (existing.version || 1) + 1;
-            oldValue = JSON.stringify(existing.value);
+        if (this.isRedisAvailable() && this.redis) {
+            const existingData = await this.redis.get(memKey);
+            if (existingData) {
+                const existing = JSON.parse(existingData);
+                version = (existing.version || 1) + 1;
+                oldValue = JSON.stringify(existing.value);
+            }
+        }
+        else {
+            this.expireMemory();
+            const row = this.db.prepare(`SELECT value, version FROM shared_memory WHERE key = ? AND scope = ?`).get(key, scope);
+            if (row) {
+                version = (row.version || 1) + 1;
+                oldValue = row.value;
+            }
         }
         const expiresAt = ttlSeconds ? now + ttlSeconds : null;
         const memObj = {
@@ -642,34 +698,45 @@ class OrchestrationDB {
             expires_at: expiresAt,
             created_at: now
         };
-        if (ttlSeconds) {
-            await this.redis.set(memKey, JSON.stringify(memObj), 'EX', ttlSeconds);
+        if (this.isRedisAvailable() && this.redis) {
+            if (ttlSeconds) {
+                await this.redis.set(memKey, JSON.stringify(memObj), 'EX', ttlSeconds);
+            }
+            else {
+                await this.redis.set(memKey, JSON.stringify(memObj));
+            }
         }
-        else {
-            await this.redis.set(memKey, JSON.stringify(memObj));
-        }
-        // Fix 3: Write transaction dispatched to worker thread.
-        await this._writePool.run({
-            type: 'writeMemory',
-            dbPath: this.db.name,
-            payload: { key, scope, value, agentId, taskId, version, expiresAt, oldValue, now }
-        });
+        await this._runWrite('writeMemory', { key, scope, value, agentId, taskId, version, expiresAt, oldValue, now });
         return { key, scope, version, written_by: agentId };
     }
     async readMemory(key, scope) {
-        const memKey = `ase:memory:${scope}:${key}`;
-        const data = await this.redis.get(memKey);
-        if (!data) {
+        if (this.isRedisAvailable() && this.redis) {
+            const memKey = `ase:memory:${scope}:${key}`;
+            const data = await this.redis.get(memKey);
+            if (data) {
+                const memObj = JSON.parse(data);
+                return {
+                    found: true,
+                    key: memObj.key,
+                    scope: memObj.scope,
+                    value: memObj.value,
+                    version: memObj.version,
+                    written_by: memObj.written_by
+                };
+            }
+        }
+        this.expireMemory();
+        const row = this.db.prepare(`SELECT key, scope, value, version, written_by FROM shared_memory WHERE key = ? AND scope = ?`).get(key, scope);
+        if (!row) {
             return { found: false };
         }
-        const memObj = JSON.parse(data);
         return {
             found: true,
-            key: memObj.key,
-            scope: memObj.scope,
-            value: memObj.value,
-            version: memObj.version,
-            written_by: memObj.written_by
+            key: row.key,
+            scope: row.scope,
+            value: JSON.parse(row.value),
+            version: row.version,
+            written_by: row.written_by
         };
     }
     async createTask(id, title, description, dependsOn = [], blocks = [], skillIds = [], priority = 0) {
@@ -693,25 +760,20 @@ class OrchestrationDB {
             priority,
             deadlock_broken: 0
         };
-        // Fix 3: Dispatch the INSERT transaction to the write worker.
-        // This yields the event loop during the synchronous SQLite call,
-        // preventing MCP transport stalls under concurrent agent activity.
-        await this._writePool.run({
-            type: 'createTask',
-            dbPath: this.db.name,
-            payload: { id, title, description, dependsOn, blocks, skillIds, priority, now }
-        });
-        await this.redis.set(taskKey, JSON.stringify(taskObj));
-        await this.redis.sadd('ase:tasks:pending', id);
-        if (dependsOn.length > 0) {
-            await this.redis.sadd(`ase:task:depends_on:${id}`, ...dependsOn);
-        }
-        for (const upstreamId of dependsOn) {
-            await this.redis.sadd(`ase:task:blocked_by:${upstreamId}`, id);
-        }
-        for (const downstreamId of blocks) {
-            await this.redis.sadd(`ase:task:blocked_by:${id}`, downstreamId);
-            await this.redis.sadd(`ase:task:depends_on:${downstreamId}`, id);
+        await this._runWrite('createTask', { id, title, description, dependsOn, blocks, skillIds, priority, now });
+        if (this.isRedisAvailable() && this.redis) {
+            await this.redis.set(taskKey, JSON.stringify(taskObj));
+            await this.redis.sadd('ase:tasks:pending', id);
+            if (dependsOn.length > 0) {
+                await this.redis.sadd(`ase:task:depends_on:${id}`, ...dependsOn);
+            }
+            for (const upstreamId of dependsOn) {
+                await this.redis.sadd(`ase:task:blocked_by:${upstreamId}`, id);
+            }
+            for (const downstreamId of blocks) {
+                await this.redis.sadd(`ase:task:blocked_by:${id}`, downstreamId);
+                await this.redis.sadd(`ase:task:depends_on:${downstreamId}`, id);
+            }
         }
         await this.checkForDeadlocks();
         return taskObj;
@@ -719,70 +781,108 @@ class OrchestrationDB {
     async claimTask(agentId, skillAffinity = []) {
         const now = Math.floor(Date.now() / 1000);
         const timeoutAt = now + 300;
-        const pendingIds = await this.redis.sunion('ase:tasks:pending', 'ase:tasks:needs_revision');
-        if (pendingIds.length === 0)
-            return null;
-        const tasks = [];
-        for (const id of pendingIds) {
-            const data = await this.redis.get(`ase:task:${id}`);
-            if (data)
-                tasks.push(JSON.parse(data));
-        }
         const affinitySet = new Set(skillAffinity);
-        tasks.sort((a, b) => {
-            // 1. Priority descending (highest priority first)
-            const aPriority = a.priority || 0;
-            const bPriority = b.priority || 0;
-            if (bPriority !== aPriority) {
-                return bPriority - aPriority;
+        if (this.isRedisAvailable() && this.redis) {
+            const pendingIds = await this.redis.sunion('ase:tasks:pending', 'ase:tasks:needs_revision');
+            if (pendingIds.length === 0)
+                return null;
+            const tasks = [];
+            for (const id of pendingIds) {
+                const data = await this.redis.get(`ase:task:${id}`);
+                if (data)
+                    tasks.push(JSON.parse(data));
             }
-            // 2. Skill affinity match
-            const aMatches = a.skill_ids && a.skill_ids.some(s => affinitySet.has(s));
-            const bMatches = b.skill_ids && b.skill_ids.some(s => affinitySet.has(s));
+            tasks.sort((a, b) => {
+                const aPriority = a.priority || 0;
+                const bPriority = b.priority || 0;
+                if (bPriority !== aPriority)
+                    return bPriority - aPriority;
+                const aMatches = a.skill_ids && a.skill_ids.some(s => affinitySet.has(s));
+                const bMatches = b.skill_ids && b.skill_ids.some(s => affinitySet.has(s));
+                if (aMatches && !bMatches)
+                    return -1;
+                if (!aMatches && bMatches)
+                    return 1;
+                return a.created_at - b.created_at;
+            });
+            for (const task of tasks) {
+                const upstreamIds = await this.redis.smembers(`ase:task:depends_on:${task.id}`);
+                let allCompleted = true;
+                if (task.deadlock_broken !== 1 && task.deadlock_broken !== '1') {
+                    for (const upId of upstreamIds) {
+                        const isCompleted = await this.redis.sismember('ase:tasks:completed', upId);
+                        if (!isCompleted) {
+                            allCompleted = false;
+                            break;
+                        }
+                    }
+                }
+                if (allCompleted) {
+                    const multi = this.redis.multi();
+                    multi.srem('ase:tasks:pending', task.id);
+                    multi.srem('ase:tasks:needs_revision', task.id);
+                    multi.sadd('ase:tasks:claimed', task.id);
+                    const updatedTask = {
+                        ...task,
+                        status: 'claimed',
+                        assigned_to: agentId,
+                        claimed_at: now,
+                        timeout_at: timeoutAt
+                    };
+                    multi.set(`ase:task:${task.id}`, JSON.stringify(updatedTask));
+                    const results = await multi.exec();
+                    const remPending = results[0][1];
+                    const remRevision = results[1][1];
+                    if (remPending > 0 || remRevision > 0) {
+                        await this._runWrite('claimTaskWriteback', { taskId: task.id, agentId, now, timeoutAt });
+                        await this.checkForDeadlocks();
+                        return updatedTask;
+                    }
+                }
+            }
+            return null;
+        }
+        // SQLite-only fallback
+        const candidates = this.db.prepare(`SELECT id, title, description, status, depends_on, blocks, skill_ids, priority, created_at, deadlock_broken
+       FROM tasks WHERE status IN ('pending', 'needs_revision') ORDER BY priority DESC, created_at ASC`).all();
+        candidates.sort((a, b) => {
+            if ((b.priority || 0) !== (a.priority || 0))
+                return (b.priority || 0) - (a.priority || 0);
+            const aSkills = JSON.parse(a.skill_ids || '[]');
+            const bSkills = JSON.parse(b.skill_ids || '[]');
+            const aMatches = aSkills.some(s => affinitySet.has(s));
+            const bMatches = bSkills.some(s => affinitySet.has(s));
             if (aMatches && !bMatches)
                 return -1;
             if (!aMatches && bMatches)
                 return 1;
-            // 3. Creation time ascending
             return a.created_at - b.created_at;
         });
-        for (const task of tasks) {
-            const upstreamIds = await this.redis.smembers(`ase:task:depends_on:${task.id}`);
+        for (const row of candidates) {
+            const upstreamIds = JSON.parse(row.depends_on || '[]');
             let allCompleted = true;
-            if (task.deadlock_broken !== 1 && task.deadlock_broken !== '1') {
-                for (const upId of upstreamIds) {
-                    const isCompleted = await this.redis.sismember('ase:tasks:completed', upId);
-                    if (!isCompleted) {
-                        allCompleted = false;
-                        break;
-                    }
-                }
+            if (row.deadlock_broken !== 1 && upstreamIds.length > 0) {
+                const placeholders = upstreamIds.map(() => '?').join(',');
+                const completedCount = this.db.prepare(`SELECT COUNT(*) as c FROM tasks WHERE id IN (${placeholders}) AND status = 'completed'`).get(...upstreamIds).c;
+                allCompleted = completedCount === upstreamIds.length;
             }
             if (allCompleted) {
-                const multi = this.redis.multi();
-                multi.srem('ase:tasks:pending', task.id);
-                multi.srem('ase:tasks:needs_revision', task.id);
-                multi.sadd('ase:tasks:claimed', task.id);
-                const updatedTask = {
-                    ...task,
-                    status: 'claimed',
-                    assigned_to: agentId,
-                    claimed_at: now,
-                    timeout_at: timeoutAt
-                };
-                multi.set(`ase:task:${task.id}`, JSON.stringify(updatedTask));
-                const results = await multi.exec();
-                const remPending = results[0][1];
-                const remRevision = results[1][1];
-                if (remPending > 0 || remRevision > 0) {
-                    // Fix 3: Claim write-back goes to the worker thread.
-                    await this._writePool.run({
-                        type: 'claimTaskWriteback',
-                        dbPath: this.db.name,
-                        payload: { taskId: task.id, agentId, now, timeoutAt }
-                    });
+                const res = this.db.prepare(`
+          UPDATE tasks SET status = 'claimed', assigned_to = ?, claimed_at = ?, timeout_at = ?
+          WHERE id = ? AND status IN ('pending', 'needs_revision')
+        `).run(agentId, now, timeoutAt, row.id);
+                if (res.changes > 0) {
                     await this.checkForDeadlocks();
-                    return updatedTask;
+                    return {
+                        ...row,
+                        depends_on: upstreamIds,
+                        blocks: JSON.parse(row.blocks || '[]'),
+                        skill_ids: JSON.parse(row.skill_ids || '[]'),
+                        status: 'claimed',
+                        assigned_to: agentId,
+                        claimed_at: now,
+                        timeout_at: timeoutAt,
+                    };
                 }
             }
         }
@@ -791,38 +891,50 @@ class OrchestrationDB {
     async completeTask(taskId, agentId, status, output = {}, failureReason = null) {
         const now = Math.floor(Date.now() / 1000);
         const taskKey = `ase:task:${taskId}`;
-        const data = await this.redis.get(taskKey);
-        if (!data) {
-            throw new Error(`Task ${taskId} not found in Redis`);
+        let task = null;
+        if (this.isRedisAvailable() && this.redis) {
+            const data = await this.redis.get(taskKey);
+            if (data) {
+                task = JSON.parse(data);
+            }
         }
-        const task = JSON.parse(data);
+        if (!task) {
+            const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId);
+            if (!row) {
+                throw new Error(`Task ${taskId} not found`);
+            }
+            task = row;
+        }
         if (task.assigned_to !== agentId) {
             throw new Error(`Agent ${agentId} does not own task ${taskId}`);
         }
-        const multi = this.redis.multi();
-        multi.srem('ase:tasks:claimed', taskId);
         const updatedTask = {
             ...task,
             status,
             output: { ...output, failure_reason: failureReason },
-            completed_at: now
+            completed_at: now,
+            validation_status: status === 'completed' ? 'passed' : status === 'needs_revision' ? 'failed' : (task.validation_status || 'pending'),
         };
-        if (status === 'completed') {
-            updatedTask.validation_status = 'passed';
-            multi.sadd('ase:tasks:completed', taskId);
-        }
-        else if (status === 'needs_revision') {
-            updatedTask.validation_status = 'failed';
-            multi.sadd('ase:tasks:needs_revision', taskId);
+        if (status === 'needs_revision') {
             updatedTask.assigned_to = null;
             updatedTask.claimed_at = null;
             updatedTask.timeout_at = null;
         }
-        else {
-            multi.sadd('ase:tasks:failed', taskId);
+        if (this.isRedisAvailable() && this.redis) {
+            const multi = this.redis.multi();
+            multi.srem('ase:tasks:claimed', taskId);
+            if (status === 'completed') {
+                multi.sadd('ase:tasks:completed', taskId);
+            }
+            else if (status === 'needs_revision') {
+                multi.sadd('ase:tasks:needs_revision', taskId);
+            }
+            else {
+                multi.sadd('ase:tasks:failed', taskId);
+            }
+            multi.set(taskKey, JSON.stringify(updatedTask));
+            await multi.exec();
         }
-        multi.set(taskKey, JSON.stringify(updatedTask));
-        await multi.exec();
         this.db.prepare(`
       UPDATE tasks SET
         status = ?,
@@ -835,17 +947,19 @@ class OrchestrationDB {
       WHERE id = ?
     `).run(updatedTask.status, updatedTask.assigned_to, JSON.stringify(updatedTask.output), updatedTask.validation_status, updatedTask.claimed_at, updatedTask.completed_at, updatedTask.timeout_at, taskId);
         if (status === 'completed' || status === 'failed') {
-            const loopKeys = await this.redis.keys(`ase:task_loops:${taskId}:*`);
-            for (const lKey of loopKeys) {
-                const loopData = await this.redis.get(lKey);
-                if (loopData) {
-                    const l = JSON.parse(loopData);
-                    this.db.prepare(`
-            INSERT OR REPLACE INTO task_loops (task_id, loop_number, loop_name, loop_lens, output, started_at, completed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-          `).run(taskId, l.loop_number, l.loop_name, l.loop_lens, l.output, l.started_at, l.completed_at);
+            if (this.isRedisAvailable() && this.redis) {
+                const loopKeys = await this.redis.keys(`ase:task_loops:${taskId}:*`);
+                for (const lKey of loopKeys) {
+                    const loopData = await this.redis.get(lKey);
+                    if (loopData) {
+                        const l = JSON.parse(loopData);
+                        this.db.prepare(`
+              INSERT OR REPLACE INTO task_loops (task_id, loop_number, loop_name, loop_lens, output, started_at, completed_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?)
+            `).run(taskId, l.loop_number, l.loop_name, l.loop_lens, l.output, l.started_at, l.completed_at);
+                    }
+                    await this.redis.del(lKey);
                 }
-                await this.redis.del(lKey);
             }
             if (status === 'completed') {
                 this.db.prepare(`
@@ -868,19 +982,32 @@ class OrchestrationDB {
             started_at: startedAt,
             completed_at: completedAt
         };
-        await this.redis.set(loopKey, JSON.stringify(loopObj));
+        if (this.isRedisAvailable() && this.redis) {
+            await this.redis.set(loopKey, JSON.stringify(loopObj));
+        }
+        await this._runWrite('runTaskLoop', {
+            taskId,
+            agentId,
+            loopNumber,
+            loopName,
+            loopLens,
+            output,
+            startedAt,
+            completedAt
+        });
         return loopObj;
     }
     async getLoopState(taskId, sessionId) {
-        const loopKeys = await this.redis.keys(`ase:task_loops:${taskId}:*`);
         const taskLoops = [];
-        for (const key of loopKeys) {
-            const data = await this.redis.get(key);
-            if (data)
-                taskLoops.push(JSON.parse(data));
+        if (this.isRedisAvailable() && this.redis) {
+            const loopKeys = await this.redis.keys(`ase:task_loops:${taskId}:*`);
+            for (const key of loopKeys) {
+                const data = await this.redis.get(key);
+                if (data)
+                    taskLoops.push(JSON.parse(data));
+            }
+            taskLoops.sort((a, b) => a.loop_number - b.loop_number);
         }
-        taskLoops.sort((a, b) => a.loop_number - b.loop_number);
-        // If redis loops are empty, try falling back to SQLite cold archive
         if (taskLoops.length === 0) {
             const dbLoops = this.db.prepare(`
         SELECT loop_number, loop_name, loop_lens, output, started_at, completed_at
@@ -890,13 +1017,22 @@ class OrchestrationDB {
         }
         const codeLoops = [];
         if (sessionId) {
-            const codeKeys = await this.redis.keys(`ase:code_loops:${sessionId}:*`);
-            for (const key of codeKeys) {
-                const data = await this.redis.get(key);
-                if (data)
-                    codeLoops.push(JSON.parse(data));
+            if (this.isRedisAvailable() && this.redis) {
+                const codeKeys = await this.redis.keys(`ase:code_loops:${sessionId}:*`);
+                for (const key of codeKeys) {
+                    const data = await this.redis.get(key);
+                    if (data)
+                        codeLoops.push(JSON.parse(data));
+                }
+                codeLoops.sort((a, b) => a.loop_number - b.loop_number);
             }
-            codeLoops.sort((a, b) => a.loop_number - b.loop_number);
+            if (codeLoops.length === 0) {
+                const dbCode = this.db.prepare(`
+          SELECT session_id, task_id, loop_number, loop_name, input_code, output_code, changes_made, completed_at
+          FROM code_loops WHERE session_id = ? ORDER BY loop_number
+        `).all(sessionId);
+                codeLoops.push(...dbCode);
+            }
         }
         return { taskLoops, codeLoops };
     }
@@ -912,13 +1048,10 @@ class OrchestrationDB {
             changes_made: JSON.stringify(changesMade),
             completed_at: completedAt
         };
-        await this.redis.set(key, JSON.stringify(loopObj));
-        // Fix 3: Write to SQLite via worker thread.
-        await this._writePool.run({
-            type: 'recordCodeLoop',
-            dbPath: this.db.name,
-            payload: { sessionId, taskId, loopNumber, loopName, inputCode, outputCode, changes: changesMade, now: completedAt }
-        });
+        if (this.isRedisAvailable() && this.redis) {
+            await this.redis.set(key, JSON.stringify(loopObj));
+        }
+        await this._runWrite('recordCodeLoop', { sessionId, taskId, loopNumber, loopName, inputCode, outputCode, changes: changesMade, now: completedAt });
         return loopObj;
     }
     async registerAgentHeartbeat(agentId, currentTask = null) {
@@ -930,7 +1063,9 @@ class OrchestrationDB {
             current_task: currentTask,
             status: 'active'
         };
-        await this.redis.set(agentKey, JSON.stringify(agentObj), 'EX', 120);
+        if (this.isRedisAvailable() && this.redis) {
+            await this.redis.set(agentKey, JSON.stringify(agentObj), 'EX', 120);
+        }
         this.db.prepare(`
       INSERT OR REPLACE INTO agents (agent_id, last_heartbeat, current_task, status)
       VALUES (?, ?, ?, 'active')
@@ -1086,7 +1221,9 @@ class OrchestrationDB {
         if (!deadlockState.has_deadlock || deadlockState.cycles.length === 0) {
             return null;
         }
-        const policy = await this.redis.get('ase:deadlock_policy') || 'priority-based';
+        const policy = (this.isRedisAvailable() && this.redis
+            ? await this.redis.get('ase:deadlock_policy')
+            : null) || 'priority-based';
         const cycle = deadlockState.cycles[0];
         const activeTasks = this.db.prepare(`
       SELECT id, title, created_at, priority, assigned_to
@@ -1118,21 +1255,23 @@ class OrchestrationDB {
             const idx = Math.floor(Math.random() * cycleTasks.length);
             victim = cycleTasks[idx];
         }
-        const victimKey = `ase:task:${victim.id}`;
-        const victimData = await this.redis.get(victimKey);
-        if (victimData) {
-            const t = JSON.parse(victimData);
-            t.status = 'pending';
-            t.deadlock_broken = 1;
-            t.assigned_to = null;
-            t.claimed_at = null;
-            t.timeout_at = null;
-            await this.redis.multi()
-                .set(victimKey, JSON.stringify(t))
-                .srem('ase:tasks:claimed', victim.id)
-                .srem('ase:tasks:needs_revision', victim.id)
-                .sadd('ase:tasks:pending', victim.id)
-                .exec();
+        if (this.isRedisAvailable() && this.redis) {
+            const victimKey = `ase:task:${victim.id}`;
+            const victimData = await this.redis.get(victimKey);
+            if (victimData) {
+                const t = JSON.parse(victimData);
+                t.status = 'pending';
+                t.deadlock_broken = 1;
+                t.assigned_to = null;
+                t.claimed_at = null;
+                t.timeout_at = null;
+                await this.redis.multi()
+                    .set(victimKey, JSON.stringify(t))
+                    .srem('ase:tasks:claimed', victim.id)
+                    .srem('ase:tasks:needs_revision', victim.id)
+                    .sadd('ase:tasks:pending', victim.id)
+                    .exec();
+            }
         }
         this.db.prepare(`
       UPDATE tasks

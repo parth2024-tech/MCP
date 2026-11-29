@@ -13,18 +13,24 @@ const DB_DIR = getAseLogsDir();
 const DB_PATH = path_1.default.join(DB_DIR, 'dead_letters.db');
 class DeadLetterQueue {
     db;
-    constructor() {
-        try {
-            if (!fs_1.default.existsSync(DB_DIR)) {
-                fs_1.default.mkdirSync(DB_DIR, { recursive: true });
+    constructor(dbPathOverride) {
+        const targetPath = dbPathOverride && dbPathOverride.trim() ? dbPathOverride.trim() : DB_PATH;
+        if (targetPath !== ':memory:') {
+            const targetDir = path_1.default.dirname(targetPath);
+            try {
+                if (!fs_1.default.existsSync(targetDir)) {
+                    fs_1.default.mkdirSync(targetDir, { recursive: true });
+                }
+            }
+            catch (err) {
+                process.stderr.write(`DeadLetterQueue: Failed to create DB directory: ${err.message}\n`);
             }
         }
-        catch (err) {
-            process.stderr.write(`DeadLetterQueue: Failed to create DB directory: ${err.message}\n`);
-        }
-        this.db = new Database(DB_PATH);
+        this.db = new Database(targetPath);
         this.db.pragma('journal_mode = WAL');
         this.db.pragma('synchronous = NORMAL');
+        this.db.pragma('busy_timeout = 5000');
+        this.db.pragma('foreign_keys = ON');
         this._initDb();
     }
     _initDb() {
@@ -39,11 +45,36 @@ class DeadLetterQueue {
         fingerprint TEXT,
         retryable INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        replay_count INTEGER NOT NULL DEFAULT 0
+        replay_count INTEGER NOT NULL DEFAULT 0,
+        handoff_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_dlq_fingerprint ON dead_letters(fingerprint);
       CREATE INDEX IF NOT EXISTS idx_dlq_created_at ON dead_letters(created_at);
     `);
+        try {
+            this.db.exec(`ALTER TABLE dead_letters ADD COLUMN handoff_json TEXT;`);
+        }
+        catch {
+            // Ignore when column already exists
+        }
+    }
+    /**
+     * Persist structured loop hand-off diagnostics and return inserted DLQ row ID.
+     */
+    enqueueLoopHandoff(params) {
+        try {
+            const info = this.db.prepare(`
+        INSERT INTO dead_letters (req_id, tool_name, args, error_code, error_message, fingerprint, retryable, created_at, replay_count, handoff_json)
+        VALUES (?, 'run_goal_loop', ?, ?, ?, ?, 0, ?, 0, ?)
+      `).run(params.runId, JSON.stringify({ run_id: params.runId }), params.reasonCode, params.message, params.fingerprint, new Date().toISOString(), JSON.stringify(params.handoff));
+            return Number(info.lastInsertRowid);
+        }
+        catch (err) {
+            logger.error('DLQ', `Failed to enqueue loop hand-off: ${err.message}`, {
+                run_id: params.runId,
+            });
+            return null;
+        }
     }
     /**
      * Enqueue a failed tool call.

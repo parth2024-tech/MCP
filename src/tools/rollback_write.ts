@@ -39,9 +39,11 @@ export default class RollbackWriteTool extends BaseTool<any> {
       await fs.writeFile(file_path, snapshot.content, 'utf8');
     }
 
-    // Release all active locks on this file in Redis and SQLite
-    const redis = await dbManager.getRedisClient();
-    await redis.del(`ase:lock:${file_path}`);
+    // Release all active locks on this file in Redis (if available) and SQLite
+    if (typeof dbManager.isRedisAvailable === 'function' && dbManager.isRedisAvailable()) {
+      const redis = await dbManager.getRedisClient();
+      await redis.del(`ase:lock:${file_path}`);
+    }
     db.prepare(`DELETE FROM file_locks WHERE file_path = ?`).run(file_path);
 
     db.prepare(`

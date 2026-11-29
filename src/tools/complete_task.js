@@ -52,26 +52,42 @@ module.exports = function createCompleteTask(deps) {
 
       const unblocked = [];
       if (targetStatus === 'completed') {
-        const redis = await orch.getRedisClient();
-        const downstreamIds = await redis.smembers(`ase:task:blocked_by:${task_id}`);
-        for (const downId of downstreamIds) {
-          const upstreamIds = await redis.smembers(`ase:task:depends_on:${downId}`);
-          let allCompleted = true;
-          for (const upId of upstreamIds) {
-            if (upId === task_id) {
-              continue;
+        if (orch.isRedisAvailable()) {
+          const redis = await orch.getRedisClient();
+          const downstreamIds = await redis.smembers(`ase:task:blocked_by:${task_id}`);
+          for (const downId of downstreamIds) {
+            const upstreamIds = await redis.smembers(`ase:task:depends_on:${downId}`);
+            let allCompleted = true;
+            for (const upId of upstreamIds) {
+              if (upId === task_id) {
+                continue;
+              }
+              const isCompleted = await redis.sismember('ase:tasks:completed', upId);
+              if (!isCompleted) {
+                allCompleted = false;
+                break;
+              }
             }
-            const isCompleted = await redis.sismember('ase:tasks:completed', upId);
-            if (!isCompleted) {
-              allCompleted = false;
-              break;
+            if (allCompleted) {
+              const downTaskData = await redis.get(`ase:task:${downId}`);
+              if (downTaskData) {
+                const downTask = JSON.parse(downTaskData);
+                unblocked.push({ id: downId, title: downTask.title });
+              }
             }
           }
-          if (allCompleted) {
-            const downTaskData = await redis.get(`ase:task:${downId}`);
-            if (downTaskData) {
-              const downTask = JSON.parse(downTaskData);
-              unblocked.push({ id: downId, title: downTask.title });
+        } else {
+          const downRows = db.prepare(`SELECT downstream_task_id FROM task_dependencies WHERE upstream_task_id = ?`).all(task_id);
+          for (const row of downRows) {
+            const downId = row.downstream_task_id;
+            const incompleteCount = db.prepare(`
+              SELECT COUNT(*) as c FROM task_dependencies td
+              JOIN tasks t ON t.id = td.upstream_task_id
+              WHERE td.downstream_task_id = ? AND td.upstream_task_id != ? AND t.status != 'completed'
+            `).get(downId, task_id).c;
+            if (incompleteCount === 0) {
+              const downTask = db.prepare(`SELECT id, title FROM tasks WHERE id = ?`).get(downId);
+              if (downTask) unblocked.push({ id: downTask.id, title: downTask.title });
             }
           }
         }

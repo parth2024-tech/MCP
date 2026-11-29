@@ -17,7 +17,7 @@ const DEFAULT_ROLE_CAPABILITIES = {
         'query_skills', 'query_skills_ranked', 'rag_query', 'load_skill', 'get_project_prompt',
         'search_tools', 'upgrade_skill_pin',
         // Loop engineering
-        'run_goal_loop', 'run_task_loop', 'validate_output', 'get_validation_result',
+        'run_goal_loop', 'run_task_loop', 'get_loop_state', 'validate_output', 'get_validation_result',
         'refine_and_write', 'rollback_write', 'get_write_diff',
         // Memory & learning
         'record_learned_lesson', 'update_project_rules',
@@ -38,12 +38,12 @@ const DEFAULT_ROLE_CAPABILITIES = {
     ],
     reviewer: [
         'query_skills', 'query_skills_ranked', 'rag_query', 'get_project_prompt',
-        'search_tools', 'get_metrics', 'read_native_transcript', 'get_health',
+        'search_tools', 'get_metrics', 'read_native_transcript', 'get_health', 'get_loop_state',
     ],
     audit: [
         'get_project_prompt', 'search_tools', 'get_metrics',
         'read_native_transcript', 'query_skills', 'rag_query', 'get_health',
-        'read_memory', 'write_memory',
+        'get_loop_state', 'read_memory', 'write_memory',
     ],
 };
 // Role aliases (short-hand → canonical capability set)

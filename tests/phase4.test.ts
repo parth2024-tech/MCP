@@ -413,8 +413,8 @@ describe('ASE MCP Server Phase 4 Upgrades', () => {
     });
   });
 
-  describe('T4-C: Cross-Session Codebase Index Invalidation', () => {
-    it('refine_and_write synchronously calls ASTIndexer.indexFile on success', async () => {
+  describe('T4-C: Cross-Session Snapshot & Write Event Recording', () => {
+    it('refine_and_write normalizes content, captures snapshot, and logs file_written without Neo4j ASTIndexer', async () => {
       const dev = await executeTool('register_agent', { role: 'dev', capabilities: ['*'] });
       const token = dev.agent_token;
       const agentId = dev.agent_id;
@@ -425,17 +425,18 @@ describe('ASE MCP Server Phase 4 Upgrades', () => {
         task_id: 'task-idx',
         agent_id: agentId,
         file_path: 'index_test.js',
-        code: 'function test() {}',
+        code: 'function test() {}   ',
         dry_run: false,
         agent_token: token
       });
 
       try {
         expect(writeRes.status).toBe('WRITTEN');
-        expect(writeRes.index_updated).toBe(true);
-        expect(indexFileCalledWith).not.toBeNull();
-        expect(indexFileCalledWith!.filePath).toBe('index_test.js');
-        expect(indexFileCalledWith!.content).toContain('function test() {}');
+        expect(writeRes.snapshot_id).toBeDefined();
+        expect(writeRes.index_updated).toBeUndefined();
+        expect(indexFileCalledWith).toBeNull();
+        const written = await fs.readFile('index_test.js', 'utf8');
+        expect(written).toBe('function test() {}\n');
       } finally {
         try { await fs.unlink('index_test.js'); } catch (e) {}
       }

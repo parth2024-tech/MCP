@@ -128,14 +128,14 @@ describe('ASE MCP Server Phase 4 Fixes Verification', () => {
     return parsed;
   }
 
-  describe('Fix 1: Tiered Execution Model', () => {
-    it('automatically executes loops 2, 3, and 4 when loop 1 finishes', async () => {
+  describe('Fix 1: Sequential Loop Execution (No Fake Simulation)', () => {
+    it('executes loop 1 sequentially without fabricating loops 2, 3, and 4', async () => {
       const dev = await executeTool('register_agent', { role: 'developer', capabilities: ['*'] });
       const token = dev.agent_token;
 
       // Create a task
       const task = await executeTool('create_task', {
-        title: 'Tiered Loop Task',
+        title: 'Sequential Loop Task',
         priority: 5,
         agent_token: token
       });
@@ -158,16 +158,13 @@ describe('ASE MCP Server Phase 4 Fixes Verification', () => {
 
       expect(loop1Res.status).toBe('LOOP_COMPLETE');
       expect(loop1Res.completed_loop).toBe(1);
-      expect(loop1Res.intermediate_loops_completed).toEqual([2, 3, 4]);
-      expect(loop1Res.next_loop).toBe(5);
+      expect(loop1Res.intermediate_loops_completed).toBeUndefined();
+      expect(loop1Res.next_loop).toBe(2);
 
-      // Verify that loop 2, 3, and 4 exist and are recorded in the DB
+      // Verify only loop 1 exists and is recorded cleanly in the DB
       const loopState = await dbInstance.getLoopState(task.id);
-      expect(loopState.taskLoops).toHaveLength(4);
+      expect(loopState.taskLoops).toHaveLength(1);
       expect(loopState.taskLoops[0].loop_number).toBe(1);
-      expect(loopState.taskLoops[1].loop_number).toBe(2);
-      expect(loopState.taskLoops[2].loop_number).toBe(3);
-      expect(loopState.taskLoops[3].loop_number).toBe(4);
     });
   });
 

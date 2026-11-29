@@ -25,6 +25,8 @@ import { Container } from './src/core/Container';
 
 import { RedisService } from './src/services/redis-service';
 import { DeadLetterQueue } from './src/services/dead-letter-queue';
+import { LoopStore } from './src/services/loop/loop-store';
+import { reconcileOrphanedLoops } from './src/services/loop/recovery';
 import { startMemoryMonitoring, stopMemoryMonitoring } from './src/utils/memory-guard';
 import { startWatchdog, stopWatchdog } from './src/services/health-watchdog';
 import { ServiceRegistry } from './src/services/service-registry';
@@ -120,7 +122,23 @@ const orchestrationDb = OrchestrationDB.getInstance();
 const spokeManager = new SpokeManager();
 const redisService = new RedisService();
 const dlq = new DeadLetterQueue();
+const loopStore = new LoopStore(orchestrationDb.getDB());
 const serviceRegistry = new ServiceRegistry(container);
+
+if (loopStore.listRunningRuns().length > 0) {
+  reconcileOrphanedLoops({ store: loopStore, orchestrationDb, dlq })
+    .then((actions) => {
+      if (actions.length > 0) {
+        logger.warn('LoopRecovery', `Reconciled ${actions.length} orphaned loop run(s) at startup`, {
+          actions: actions.map((a) => ({ runId: a.runId, action: a.action })),
+        });
+      }
+    })
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error('LoopRecovery', `Startup loop recovery failed: ${msg}`);
+    });
+}
 
 spokeManager.initialize().catch((err: any) => {
   logger.error('Server', `Failed to initialize Spoke Manager: ${err.message}`);
@@ -143,6 +161,7 @@ container.register('ToolSearch', ToolSearch);
 container.register('Metrics', metrics);
 container.register('SessionToolCache', new (require('./src/core/Cache').SessionToolCache)());
 container.register('DeadLetterQueue', dlq);
+container.register('LoopStore', loopStore);
 container.register('ServiceRegistry', serviceRegistry);
 
 // Start Watchdogs & Monitoring (OpenHands-inspired resilience)

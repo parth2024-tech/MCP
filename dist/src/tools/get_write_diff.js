@@ -13,9 +13,12 @@ class GetWriteDiffTool extends BaseTool_1.BaseTool {
         const dbManager = context.container.resolve('OrchestrationDB');
         const db = dbManager.getDB();
         const redis = await dbManager.getRedisClient();
-        // Try fetching from Redis first
+        // Try fetching from Redis first when available
         const loops = [];
-        const codeKeys = await redis.keys(`ase:code_loops:${write_session_id}:*`);
+        let codeKeys = [];
+        if (typeof dbManager.isRedisAvailable === 'function' && dbManager.isRedisAvailable()) {
+            codeKeys = await redis.keys(`ase:code_loops:${write_session_id}:*`);
+        }
         if (codeKeys.length > 0) {
             for (const key of codeKeys) {
                 const data = await redis.get(key);

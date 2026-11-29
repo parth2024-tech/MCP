@@ -26,6 +26,8 @@ catch (_) { }
 const Container_1 = require("./src/core/Container");
 const redis_service_1 = require("./src/services/redis-service");
 const dead_letter_queue_1 = require("./src/services/dead-letter-queue");
+const loop_store_1 = require("./src/services/loop/loop-store");
+const recovery_1 = require("./src/services/loop/recovery");
 const memory_guard_1 = require("./src/utils/memory-guard");
 const health_watchdog_1 = require("./src/services/health-watchdog");
 const service_registry_1 = require("./src/services/service-registry");
@@ -112,7 +114,22 @@ const orchestrationDb = OrchestrationDB.getInstance();
 const spokeManager = new SpokeManager();
 const redisService = new redis_service_1.RedisService();
 const dlq = new dead_letter_queue_1.DeadLetterQueue();
+const loopStore = new loop_store_1.LoopStore(orchestrationDb.getDB());
 const serviceRegistry = new service_registry_1.ServiceRegistry(container);
+if (loopStore.listRunningRuns().length > 0) {
+    (0, recovery_1.reconcileOrphanedLoops)({ store: loopStore, orchestrationDb, dlq })
+        .then((actions) => {
+        if (actions.length > 0) {
+            logger.warn('LoopRecovery', `Reconciled ${actions.length} orphaned loop run(s) at startup`, {
+                actions: actions.map((a) => ({ runId: a.runId, action: a.action })),
+            });
+        }
+    })
+        .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error('LoopRecovery', `Startup loop recovery failed: ${msg}`);
+    });
+}
 spokeManager.initialize().catch((err) => {
     logger.error('Server', `Failed to initialize Spoke Manager: ${err.message}`);
 });
@@ -133,6 +150,7 @@ container.register('ToolSearch', ToolSearch);
 container.register('Metrics', metrics);
 container.register('SessionToolCache', new (require('./src/core/Cache').SessionToolCache)());
 container.register('DeadLetterQueue', dlq);
+container.register('LoopStore', loopStore);
 container.register('ServiceRegistry', serviceRegistry);
 // Start Watchdogs & Monitoring (OpenHands-inspired resilience)
 (0, memory_guard_1.startMemoryMonitoring)(container);
