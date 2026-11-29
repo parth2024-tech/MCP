@@ -50,26 +50,38 @@ class ToolRegistry {
         // Inject agent_token to all tools except the bootstrap tool register_agent
         const authRequired = process.env.ASE_AUTH_REQUIRED !== 'false';
         if (authRequired && tool.name !== 'register_agent') {
-            // 1. Extend Zod schema for TypeScript tools
+            const tokenField = z
+                .string()
+                .describe('Signed agent session token required for all tool calls');
+            // 1. Inject agent_token into TypeScript Zod schemas (ZodObject or ZodDiscriminatedUnion/ZodUnion)
+            let schemaUpdated = false;
             if (tool.schema && typeof tool.schema.extend === 'function') {
-                tool.schema = tool.schema.extend({
-                    agent_token: z.string().describe('Signed agent session token required for all tool calls')
-                });
+                tool.schema = tool.schema.extend({ agent_token: tokenField });
+                schemaUpdated = true;
             }
-            // 2. Inject into inputSchema for legacy JavaScript tools
-            if (tool.inputSchema) {
-                if (!tool.inputSchema.properties) {
-                    tool.inputSchema.properties = {};
-                }
-                tool.inputSchema.properties.agent_token = {
-                    type: 'string',
-                    description: 'Signed agent session token required for all tool calls'
-                };
-                if (!tool.inputSchema.required) {
-                    tool.inputSchema.required = [];
-                }
-                if (!tool.inputSchema.required.includes('agent_token')) {
-                    tool.inputSchema.required.push('agent_token');
+            else if (tool.schema && typeof tool.schema.and === 'function') {
+                tool.schema = tool.schema.and(z.object({ agent_token: tokenField }));
+                schemaUpdated = true;
+            }
+            // 2. Inject into plain inputSchema object for legacy JavaScript tools
+            const proto = Object.getPrototypeOf(tool);
+            const hasInputSchemaGetter = Boolean(proto && Object.getOwnPropertyDescriptor(proto, 'inputSchema')?.get);
+            if (!schemaUpdated || !hasInputSchemaGetter) {
+                const schemaObj = tool.inputSchema;
+                if (schemaObj && typeof schemaObj === 'object' && !Array.isArray(schemaObj.oneOf) && !Array.isArray(schemaObj.allOf)) {
+                    if (!schemaObj.properties) {
+                        schemaObj.properties = {};
+                    }
+                    schemaObj.properties.agent_token = {
+                        type: 'string',
+                        description: 'Signed agent session token required for all tool calls',
+                    };
+                    if (!Array.isArray(schemaObj.required)) {
+                        schemaObj.required = [];
+                    }
+                    if (!schemaObj.required.includes('agent_token')) {
+                        schemaObj.required.push('agent_token');
+                    }
                 }
             }
         }

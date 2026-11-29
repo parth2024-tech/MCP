@@ -103,6 +103,48 @@ export class DeadLetterQueue {
     }
   }
 
+  getLoopHandoff(id: number): {
+    readonly id: number;
+    readonly errorCode: string;
+    readonly errorMessage: string;
+    readonly createdAt: string;
+    readonly handoff: Record<string, unknown> | null;
+  } | null {
+    try {
+      const row = this.db
+        .prepare(
+          'SELECT id, error_code, error_message, handoff_json, created_at FROM dead_letters WHERE id = ?'
+        )
+        .get(id) as
+        | {
+            id: number;
+            error_code: string;
+            error_message: string;
+            handoff_json: string | null;
+            created_at: string;
+          }
+        | undefined;
+      if (!row) return null;
+      let handoff: Record<string, unknown> | null = null;
+      if (row.handoff_json) {
+        try {
+          handoff = JSON.parse(row.handoff_json) as Record<string, unknown>;
+        } catch {
+          handoff = null;
+        }
+      }
+      return {
+        id: row.id,
+        errorCode: row.error_code,
+        errorMessage: row.error_message,
+        createdAt: row.created_at,
+        handoff,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Enqueue a failed tool call.
    */

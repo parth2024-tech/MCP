@@ -1,0 +1,10 @@
+---
+description: Canonical FSM loop runtime governance for worktree-isolated convergence and anti-reward-hacking enforcement
+alwaysApply: true
+---
+
+# Canonical FSM Loop Runtime (`run_goal_loop` / `get_loop_state`)
+
+- Use `run_goal_loop` (`action: "start"` -> mutate strictly inside returned `worktree_path` -> `action: "step"`, `max_iterations <= 8`) for iterative bugfixes (`code-fix`), structural refactors (`refactor`), and metric regressions (`eval-regression`). Query canonical SQLite state via `get_loop_state` (`run_id`).
+- Honor `ABSTAIN` (`ABSTAIN_GROUNDING_FAILED` / `GROUNDING_ABSTAIN`), `OSCILLATION_ABORT`, and `ESCALATE_HUMAN` (`dlq_id` hand-off) fail-closed immediately; never retry around missing internal entities or mutate the main tree outside the loop worktree.
+- On `REVIEW_REJECTED` (Layer B AST auditor), fix the underlying defect rather than adding `.skip`/`.only`/`.todo`, `: any`/`as any`, `@ts-ignore`, `eslint-disable`, empty `catch {}`, `// TODO`/`// FIXME`, tautological assertions, guardrail edits, or editing pre-existing assertions under `code-fix`.

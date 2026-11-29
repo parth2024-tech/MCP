@@ -4,6 +4,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.LoopEngine = void 0;
+exports.computeGitDiffText = computeGitDiffText;
+exports.commitVerifiedTreeOnBranch = commitVerifiedTreeOnBranch;
+exports.buildRequiredHumanDecision = buildRequiredHumanDecision;
 const child_process_1 = require("child_process");
 const crypto_1 = __importDefault(require("crypto"));
 const fs_1 = __importDefault(require("fs"));
@@ -32,6 +35,21 @@ async function computeGitDiffText(worktreePath, baseTreeSha, targetTreeSha, maxC
     catch {
         return '';
     }
+}
+async function commitVerifiedTreeOnBranch(worktreePath, baseSha, treeSha, branchName, runId) {
+    const gitEnv = { ...process.env, LC_ALL: 'C' };
+    const { stdout: commitOut } = await execFileAsync('git', ['commit-tree', treeSha, '-p', baseSha, '-m', `loop(${runId}): verified convergence`], { cwd: worktreePath, env: gitEnv });
+    const commitSha = commitOut.trim();
+    const safeRef = branchName.startsWith('refs/heads/') ? branchName : `refs/heads/${branchName}`;
+    await execFileAsync('git', ['update-ref', safeRef, commitSha], {
+        cwd: worktreePath,
+        env: gitEnv,
+    });
+    await execFileAsync('git', ['read-tree', '--reset', '-u', commitSha], {
+        cwd: worktreePath,
+        env: gitEnv,
+    });
+    return commitSha;
 }
 function buildRequiredHumanDecision(reasonCode, goal) {
     switch (reasonCode) {

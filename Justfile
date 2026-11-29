@@ -104,6 +104,10 @@ rag-sync-dirty:
 rag-eval split="dev":
     npx tsx evals/rag/run-eval.ts --split {{split}} --db .cache/rag-tier1.db --enforce-gates
 
+# Run 20-scenario Canonical FSM Loop adversarial benchmark (--enforce-gates)
+loop-eval:
+    npx tsx evals/loop/run-eval.ts --enforce-gates
+
 # Install git hooks via lefthook (including post-commit rag-sync to keep $ASE_HOME/rag.db synced)
 install-rag-hook:
     @lefthook install

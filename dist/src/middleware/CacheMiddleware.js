@@ -28,6 +28,22 @@ const metrics = require('../utils/metrics');
  *    Caches tool results in the in-memory SessionToolCache for read-heavy
  *    tools within the same agent session.
  */
+const NON_CACHEABLE_TOOLS = new Set([
+    'run_goal_loop',
+    'get_loop_state',
+    'run_task_loop',
+    'refine_and_write',
+    'rollback_write',
+    'acquire_file_lock',
+    'release_file_lock',
+    'renew_lock_ttl',
+    'create_task',
+    'claim_task',
+    'complete_task',
+    'preempt_task',
+    'write_memory',
+    'manage_worktree',
+]);
 class CacheMiddleware {
     async handle(context, next) {
         // ── Layer 1: DEDUPE_KEY guard ─────────────────────────────────────────────
@@ -58,21 +74,26 @@ class CacheMiddleware {
                 // Non-fatal: if dedupe check fails, proceed normally
             }
         }
+        const bypassSessionCache = NON_CACHEABLE_TOOLS.has(context.name);
         // ── Layer 2: In-session response cache ────────────────────────────────────
         const cache = context.container.resolve('SessionToolCache');
-        const cachedResult = cache.get(context.name, context.args);
-        if (cachedResult) {
-            context.result = {
-                content: [{ type: 'text', text: `[CACHED]\n${JSON.stringify(cachedResult, null, 2)}` }]
-            };
-            context.handled = true;
-            return; // Stop chain
+        if (!bypassSessionCache) {
+            const cachedResult = cache.get(context.name, context.args);
+            if (cachedResult) {
+                context.result = {
+                    content: [{ type: 'text', text: `[CACHED]\n${JSON.stringify(cachedResult, null, 2)}` }]
+                };
+                context.handled = true;
+                return; // Stop chain
+            }
         }
         await next();
         // ── Post-execution: record in session cache and dedupe_log ────────────────
         if (context.handled && !context.isError && context.result) {
-            // Session cache (in-memory, fast)
-            cache.set(context.name, context.args, context.result);
+            // Session cache (in-memory, fast; skipped for stateful loop/lock/task mutations)
+            if (!bypassSessionCache) {
+                cache.set(context.name, context.args, context.result);
+            }
             // Dedupe log (SQLite, cross-session idempotency)
             if (dedupeKey) {
                 try {

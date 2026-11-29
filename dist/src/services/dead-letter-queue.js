@@ -76,6 +76,34 @@ class DeadLetterQueue {
             return null;
         }
     }
+    getLoopHandoff(id) {
+        try {
+            const row = this.db
+                .prepare('SELECT id, error_code, error_message, handoff_json, created_at FROM dead_letters WHERE id = ?')
+                .get(id);
+            if (!row)
+                return null;
+            let handoff = null;
+            if (row.handoff_json) {
+                try {
+                    handoff = JSON.parse(row.handoff_json);
+                }
+                catch {
+                    handoff = null;
+                }
+            }
+            return {
+                id: row.id,
+                errorCode: row.error_code,
+                errorMessage: row.error_message,
+                createdAt: row.created_at,
+                handoff,
+            };
+        }
+        catch {
+            return null;
+        }
+    }
     /**
      * Enqueue a failed tool call.
      */

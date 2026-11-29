@@ -108,7 +108,7 @@ export interface LoopExecutionResult {
   readonly lastAuditResult: AuditDiffResult | null;
 }
 
-async function computeGitDiffText(
+export async function computeGitDiffText(
   worktreePath: string,
   baseTreeSha: string,
   targetTreeSha?: string,
@@ -130,7 +130,33 @@ async function computeGitDiffText(
   }
 }
 
-function buildRequiredHumanDecision(reasonCode: string, goal: string): string {
+export async function commitVerifiedTreeOnBranch(
+  worktreePath: string,
+  baseSha: string,
+  treeSha: string,
+  branchName: string,
+  runId: string
+): Promise<string> {
+  const gitEnv = { ...process.env, LC_ALL: 'C' };
+  const { stdout: commitOut } = await execFileAsync(
+    'git',
+    ['commit-tree', treeSha, '-p', baseSha, '-m', `loop(${runId}): verified convergence`],
+    { cwd: worktreePath, env: gitEnv }
+  );
+  const commitSha = commitOut.trim();
+  const safeRef = branchName.startsWith('refs/heads/') ? branchName : `refs/heads/${branchName}`;
+  await execFileAsync('git', ['update-ref', safeRef, commitSha], {
+    cwd: worktreePath,
+    env: gitEnv,
+  });
+  await execFileAsync('git', ['read-tree', '--reset', '-u', commitSha], {
+    cwd: worktreePath,
+    env: gitEnv,
+  });
+  return commitSha;
+}
+
+export function buildRequiredHumanDecision(reasonCode: string, goal: string): string {
   switch (reasonCode) {
     case 'GROUNDING_ABSTAIN':
     case 'GROUNDING_EMPTY_NO_FALLBACK':
