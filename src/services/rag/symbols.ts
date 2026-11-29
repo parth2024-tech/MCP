@@ -24,6 +24,8 @@ const SENTENCE_PROPER_IGNORE = new Set([
   'What', 'Which', 'Where', 'When', 'Who', 'Why', 'How',
   'Does', 'Do', 'Did', 'Is', 'Are', 'Was', 'Were', 'Can', 'Could', 'Would', 'Should',
   'The', 'This', 'That', 'These', 'Those', 'See', 'For', 'In', 'On', 'At', 'By',
+  'Fix', 'Refactor', 'Update', 'Debug', 'Resolve', 'Verify', 'Check', 'Ensure', 'Implement', 'Patch', 'Add', 'Remove',
+  'Error', 'Cannot', 'Property', 'Type', 'Module', 'Found', 'Process', 'Failed', 'Expected', 'Received',
   'Node', 'Linux', 'Arch', 'Streamable', 'Model', 'Context', 'Protocol', 'Browser',
   'Actions', 'GitHub', 'Request', 'Response', 'Phase', 'Tier', 'Server', 'Client',
 ]);

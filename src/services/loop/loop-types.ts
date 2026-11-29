@@ -80,6 +80,7 @@ export interface ProgressVector {
   readonly failedTests: number;
   readonly targetEvalScore: number | null;
   readonly diffSize: number;
+  readonly diffLines?: number;
 }
 
 export interface GroundingPreCheckResult {
