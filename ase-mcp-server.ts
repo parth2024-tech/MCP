@@ -25,6 +25,7 @@ import { Container } from './src/core/Container';
 
 import { RedisService } from './src/services/redis-service';
 import { DeadLetterQueue } from './src/services/dead-letter-queue';
+import { GravitasStore } from './src/services/gravitas/gravitas-store';
 import { LoopStore } from './src/services/loop/loop-store';
 import { reconcileOrphanedLoops } from './src/services/loop/recovery';
 import { startMemoryMonitoring, stopMemoryMonitoring } from './src/utils/memory-guard';
@@ -123,6 +124,7 @@ const spokeManager = new SpokeManager();
 const redisService = new RedisService();
 const dlq = new DeadLetterQueue();
 const loopStore = new LoopStore(orchestrationDb.getDB());
+const gravitasStore = new GravitasStore(orchestrationDb.getDB());
 const serviceRegistry = new ServiceRegistry(container);
 
 if (loopStore.listRunningRuns().length > 0) {
@@ -162,6 +164,7 @@ container.register('Metrics', metrics);
 container.register('SessionToolCache', new (require('./src/core/Cache').SessionToolCache)());
 container.register('DeadLetterQueue', dlq);
 container.register('LoopStore', loopStore);
+container.register('GravitasStore', gravitasStore);
 container.register('ServiceRegistry', serviceRegistry);
 
 // Start Watchdogs & Monitoring (OpenHands-inspired resilience)
