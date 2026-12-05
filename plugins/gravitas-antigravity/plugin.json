@@ -1,0 +1,6 @@
+{
+  "name": "gravitas-antigravity",
+  "version": "1.0.0",
+  "description": "GRAVITAS deterministic PreToolUse and Stop completion-gate enforcement plugin for Antigravity.",
+  "hooks": "./hooks/hooks.json"
+}

@@ -2,9 +2,13 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
 import { BaseTool, ToolContext } from '../core/BaseTool';
+import { loadRepoGravitasConfig } from '../services/gravitas/gravitas-store';
+import type { ValidatorAuthority } from '../services/gravitas/gravitas-types';
 import { resolveGravitasStore } from '../services/gravitas/resolve-store';
+import { computeWorkspaceFingerprint } from '../services/gravitas/workspace-fingerprint';
 
 const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_CHARS = 4000;
 
 const GravitasVerifySchema = z.object({
   action: z.enum(['run_validator', 'completion_gate']),
@@ -19,7 +23,7 @@ type GravitasVerifyArgs = z.infer<typeof GravitasVerifySchema>;
 export default class GravitasVerifyTool extends BaseTool<GravitasVerifyArgs> {
   name = 'gravitas_verify';
   description =
-    'Execute declared GRAVITAS validators (recording hash-linked PASS/FAIL evidence) or evaluate the Completion Gate (VERDICT: PASS / FAIL).';
+    'Execute declared GRAVITAS validators (recording workspace-fingerprinted PASS/FAIL evidence) or evaluate the Completion Gate (VERDICT: PASS / FAIL).';
   schema = GravitasVerifySchema;
 
   protected async execute(args: GravitasVerifyArgs, context: ToolContext): Promise<unknown> {
@@ -38,13 +42,36 @@ export default class GravitasVerifyTool extends BaseTool<GravitasVerifyArgs> {
       throw new Error('validator_id is required when action=run_validator');
     }
 
+    const repoCfg = loadRepoGravitasConfig(contract.repo_root);
+    const repoValidator = (repoCfg.validators ?? []).find((v) => v.id === args.validator_id);
     const declared = contract.validators.find((v) => v.id === args.validator_id);
-    const cmd = args.command ?? declared?.command;
+
+    let cmd: readonly string[] | undefined;
+    let authority: ValidatorAuthority = 'agent-defined';
+
+    if (args.command && args.command.length > 0) {
+      cmd = args.command;
+      if (
+        repoValidator &&
+        JSON.stringify(repoValidator.command) === JSON.stringify(args.command)
+      ) {
+        authority = 'repo-config';
+      } else {
+        authority = 'agent-defined';
+      }
+    } else if (repoValidator) {
+      cmd = repoValidator.command;
+      authority = 'repo-config';
+    } else if (declared) {
+      cmd = declared.command;
+      authority = declared.authority ?? 'agent-defined';
+    }
+
     if (!cmd || cmd.length === 0) {
       throw new Error(`No command provided or declared for validator_id=${args.validator_id}`);
     }
 
-    const timeout = declared?.timeout_ms ?? args.timeout_ms;
+    const timeout = repoValidator?.timeout_ms ?? declared?.timeout_ms ?? args.timeout_ms;
     const [bin, ...cmdArgs] = cmd;
     let exitCode = 0;
     let output = '';
@@ -57,27 +84,44 @@ export default class GravitasVerifyTool extends BaseTool<GravitasVerifyArgs> {
       });
       output = `${res.stdout ?? ''}${res.stderr ?? ''}`.trim();
     } catch (err: unknown) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const e = err as {
+        code?: number | string;
+        killed?: boolean;
+        signal?: string;
+        stdout?: string;
+        stderr?: string;
+        message?: string;
+      };
       exitCode = typeof e.code === 'number' ? e.code : 1;
-      output = `${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.message ?? ''}`.trim();
+      const timeoutNote = e.killed ? `[TIMEOUT after ${timeout}ms]\n` : '';
+      output = `${timeoutNote}${e.stdout ?? ''}\n${e.stderr ?? ''}\n${e.message ?? ''}`.trim();
     }
 
     const verdict = exitCode === 0 ? 'PASS' : 'FAIL';
+    const workspaceFp = computeWorkspaceFingerprint(
+      contract.repo_root,
+      contract.allowed_write_scope,
+    );
     const entry = store.appendEvidence({
       contract_id: contract.contract_id,
       kind: 'validator',
       validator_id: args.validator_id,
+      validator_authority: authority,
       command: cmd,
       exit_code: exitCode,
       verdict,
-      output_excerpt: output.slice(0, 4000),
+      workspace_fingerprint: workspaceFp,
+      output_excerpt: output.slice(0, MAX_OUTPUT_CHARS),
     });
 
     return {
       success: verdict === 'PASS',
       verdict,
+      authority,
       formatted_verdict:
-        verdict === 'PASS' ? 'VERDICT: PASS' : `VERDICT: FAIL -- validator ${args.validator_id} exited ${exitCode}`,
+        verdict === 'PASS'
+          ? `VERDICT: PASS (${authority})`
+          : `VERDICT: FAIL (${authority}) -- validator ${args.validator_id} exited ${exitCode}`,
       entry,
     };
   }
