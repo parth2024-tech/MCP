@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { BaseTool, ToolContext } from '../core/BaseTool';
 import { canonicalizePath, computeFileSha256 } from '../services/gravitas/gravitas-policy';
+import type { EvidenceEntry } from '../services/gravitas/gravitas-types';
 import { resolveGravitasStore } from '../services/gravitas/resolve-store';
 
 const GravitasEvidenceSchema = z.object({
@@ -17,7 +18,7 @@ type GravitasEvidenceArgs = z.infer<typeof GravitasEvidenceSchema>;
 export default class GravitasEvidenceTool extends BaseTool<GravitasEvidenceArgs> {
   name = 'gravitas_evidence';
   description =
-    'Append to or inspect the GRAVITAS hash-linked evidence ledger (record_read, record_mutation, record_failure, resolve_failure, list, verify_chain).';
+    'Append to or inspect the GRAVITAS hash-linked evidence ledger (server-hashed record_read, optional record_mutation hint, record_failure, resolve_failure, list, verify_chain).';
   schema = GravitasEvidenceSchema;
 
   protected async execute(args: GravitasEvidenceArgs, context: ToolContext): Promise<unknown> {
@@ -32,15 +33,19 @@ export default class GravitasEvidenceTool extends BaseTool<GravitasEvidenceArgs>
         if (args.paths.length === 0) {
           throw new Error('paths is required for record_read');
         }
-        const resolvedFirst = canonicalizePath(args.paths[0], contract.repo_root);
-        const fileSha = computeFileSha256(resolvedFirst);
-        const entry = store.appendEvidence({
-          contract_id: contract.contract_id,
-          kind: 'read',
-          target_paths: args.paths,
-          file_sha256: fileSha,
-        });
-        return { success: true, entry };
+        const entries: EvidenceEntry[] = [];
+        for (const p of args.paths) {
+          const resolved = canonicalizePath(p, contract.repo_root);
+          const fileSha = computeFileSha256(resolved);
+          const entry = store.appendEvidence({
+            contract_id: contract.contract_id,
+            kind: 'read',
+            target_paths: [p],
+            file_sha256: fileSha,
+          });
+          entries.push(entry);
+        }
+        return { success: true, entry: entries[entries.length - 1], entries };
       }
       case 'record_mutation': {
         if (args.paths.length === 0) {

@@ -18,7 +18,7 @@ type GravitasGuardArgs = z.infer<typeof GravitasGuardSchema>;
 export default class GravitasGuardTool extends BaseTool<GravitasGuardArgs> {
   name = 'gravitas_guard';
   description =
-    'Pre-action GRAVITAS policy guard: enforces read-only mode lock, allowed/forbidden write scope, read-before-write grounding, destructive shell confirmation, and duplicate-failure blocking.';
+    'Pre-action GRAVITAS policy guard: enforces read-only mode lock, baseline deny list, write scope, fresh read-before-write SHA-256 verification, destructive shell confirmation, and duplicate-failure blocking.';
   schema = GravitasGuardSchema;
 
   protected async execute(args: GravitasGuardArgs, context: ToolContext): Promise<unknown> {
@@ -32,7 +32,7 @@ export default class GravitasGuardTool extends BaseTool<GravitasGuardArgs> {
       };
     }
 
-    const readPaths = store.getReadPaths(contract.contract_id);
+    const readFileHashes = store.getReadFileHashes(contract.contract_id);
     const failedFingerprints = store.getActiveFailedFingerprints(contract.contract_id);
 
     return evaluateAction({
@@ -47,7 +47,7 @@ export default class GravitasGuardTool extends BaseTool<GravitasGuardArgs> {
       mode: contract.mode,
       allowedWriteScope: contract.allowed_write_scope,
       forbiddenScope: contract.forbidden_scope,
-      readPaths,
+      readFileHashes,
       failedFingerprints,
       repoRoot: contract.repo_root,
     });

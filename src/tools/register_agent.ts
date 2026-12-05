@@ -31,15 +31,19 @@ const DEFAULT_ROLE_CAPABILITIES: Record<string, string[]> = {
     'manage_worktree', 'read_native_transcript',
     // Fast-jev
     'fast_jev_compact',
+    // GRAVITAS reliability runtime
+    'gravitas_contract', 'gravitas_decide', 'gravitas_guard', 'gravitas_evidence', 'gravitas_verify',
   ],
   reviewer:  [
     'query_skills', 'query_skills_ranked', 'rag_query', 'get_project_prompt',
     'search_tools', 'get_metrics', 'read_native_transcript', 'get_health', 'get_loop_state',
+    'gravitas_decide', 'gravitas_guard', 'gravitas_verify',
   ],
   audit:     [
     'get_project_prompt', 'search_tools', 'get_metrics',
     'read_native_transcript', 'query_skills', 'rag_query', 'get_health',
     'get_loop_state', 'read_memory', 'write_memory',
+    'gravitas_decide', 'gravitas_guard', 'gravitas_verify',
   ],
 };
 

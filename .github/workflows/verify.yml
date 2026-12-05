@@ -58,3 +58,6 @@ jobs:
 
       - name: Run Tier R routing evaluation gate
         run: just eval-routing
+
+      - name: Run Gravitas 90% coverage & eval gate
+        run: just gravitas-gate

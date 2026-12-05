@@ -48,6 +48,8 @@ export type DelegationRole =
   | 'impact-auditor'
   | 'test-adversary';
 
+export type ValidatorAuthority = 'repo-config' | 'user-declared' | 'agent-defined';
+
 export interface PolicySignals {
   readonly read_only?: boolean;
   readonly trivial?: boolean;
@@ -89,6 +91,7 @@ export interface ContractValidator {
   readonly command: readonly string[];
   readonly description?: string;
   readonly timeout_ms?: number;
+  readonly authority?: ValidatorAuthority;
 }
 
 export interface TaskContract {
@@ -103,6 +106,8 @@ export interface TaskContract {
   readonly required_validators: readonly string[];
   readonly validators: readonly ContractValidator[];
   readonly repo_root: string;
+  readonly contract_hash: string;
+  readonly frozen: boolean;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -146,7 +151,9 @@ export interface EvidenceEntry {
   readonly kind: EvidenceKind;
   readonly target_paths: readonly string[];
   readonly file_sha256: string | null;
+  readonly workspace_fingerprint: string | null;
   readonly validator_id: string | null;
+  readonly validator_authority: ValidatorAuthority | null;
   readonly command: readonly string[] | null;
   readonly exit_code: number | null;
   readonly verdict: Verdict | null;
@@ -160,18 +167,24 @@ export interface CriterionStatus {
   readonly id: string;
   readonly description: string;
   readonly validator_id: string;
+  readonly authority: ValidatorAuthority;
   readonly status: 'PASS' | 'FAIL' | 'MISSING' | 'STALE';
   readonly evidence_seq: number | null;
 }
 
 export interface CompletionReceipt {
   readonly contract_id: string;
+  readonly contract_hash: string;
   readonly verdict: Verdict;
   readonly formatted_verdict: string;
   readonly reason: string;
   readonly chain_valid: boolean;
   readonly chain_head_hash: string;
+  readonly chain_row_count: number;
+  readonly anchor_valid: boolean;
   readonly last_mutation_seq: number;
+  readonly workspace_fingerprint: string;
+  readonly has_agent_defined_validators: boolean;
   readonly criteria_status: readonly CriterionStatus[];
   readonly missing_validators: readonly string[];
   readonly unresolved_failures: readonly string[];
