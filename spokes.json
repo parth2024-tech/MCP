@@ -1,9 +1,112 @@
 {
   "spokes": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
-      "env": {}
+    "api_anything": {
+      "command": "node_modules/.bin/api-anything",
+      "args": ["mcp", "--no-learn", "--wait", "10s"],
+      "env": {
+        "API_ANYTHING_LOCAL_ONLY": "1"
+      },
+      "lazy": true,
+      "idleTimeoutMs": 120000,
+      "quarantineUntrusted": true,
+      "argClamps": {
+        "maxTier": 1
+      },
+      "argClampTools": ["call_operation", "call_batch"],
+      "allowedTools": [
+        "list_sites",
+        "find_sites",
+        "find_context",
+        "list_operations",
+        "call_operation",
+        "call_batch",
+        "get_result",
+        "get_job",
+        "site_status"
+      ],
+      "declaredTools": [
+        {
+          "name": "list_sites",
+          "description": "List locally configured sites in api-anything (Tier 1 read-only).",
+          "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+          "name": "find_sites",
+          "description": "Search locally available sites in api-anything by keyword.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"]
+          }
+        },
+        {
+          "name": "find_context",
+          "description": "Find relevant site operations for a query.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"]
+          }
+        },
+        {
+          "name": "list_operations",
+          "description": "List read operations available for a site.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "site": { "type": "string" } },
+            "required": ["site"]
+          }
+        },
+        {
+          "name": "call_operation",
+          "description": "Execute a Tier 1 plain-HTTP read operation for a website without a public API (output is untrusted data).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "site": { "type": "string" },
+              "op": { "type": "string" },
+              "args": { "type": "object" }
+            },
+            "required": ["site", "op"]
+          }
+        },
+        {
+          "name": "call_batch",
+          "description": "Execute multiple Tier 1 read operations in batch.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "calls": { "type": "array" } },
+            "required": ["calls"]
+          }
+        },
+        {
+          "name": "get_result",
+          "description": "Fetch a stored result by handle.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+          }
+        },
+        {
+          "name": "get_job",
+          "description": "Poll a pending api-anything read job.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+          }
+        },
+        {
+          "name": "site_status",
+          "description": "Inspect local status and readiness of a site.",
+          "inputSchema": {
+            "type": "object",
+            "properties": { "site": { "type": "string" } },
+            "required": ["site"]
+          }
+        }
+      ]
     }
   }
 }

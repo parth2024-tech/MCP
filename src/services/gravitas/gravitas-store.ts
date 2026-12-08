@@ -1,9 +1,9 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import type { BetterSqliteDb } from '../loop/loop-store';
-import {
-  getGenesisHash,
-  sha256Hex,
-} from './gravitas-policy';
+import { sha256Hex } from './gravitas-policy';
 import {
   type AcceptanceCriterion,
   type CompletionReceipt,
@@ -16,9 +16,17 @@ import {
   type PolicyDecisionRecord,
   type PolicySignals,
   type TaskContract,
+  type ValidatorAuthority,
   type Verdict,
   normalizeMode,
 } from './gravitas-types';
+import { computeWorkspaceFingerprint } from './workspace-fingerprint';
+
+const { getAseHome } = require('../../utils/ase-home') as { getAseHome: () => string };
+
+export interface GravitasStoreOptions {
+  readonly anchorLogPath?: string;
+}
 
 export interface CreateContractInput {
   readonly contract_id?: string;
@@ -39,7 +47,9 @@ export interface AppendEvidenceInput {
   readonly kind: EvidenceKind;
   readonly target_paths?: readonly string[];
   readonly file_sha256?: string | null;
+  readonly workspace_fingerprint?: string | null;
   readonly validator_id?: string | null;
+  readonly validator_authority?: ValidatorAuthority | null;
   readonly command?: readonly string[] | null;
   readonly exit_code?: number | null;
   readonly verdict?: Verdict | null;
@@ -60,6 +70,9 @@ interface ContractRow {
   required_validators_json: string;
   validators_json: string;
   repo_root: string;
+  contract_hash: string;
+  genesis_hash: string;
+  frozen: number;
   created_at: string;
   updated_at: string;
 }
@@ -73,7 +86,9 @@ interface EvidenceRow {
   kind: string;
   target_paths_json: string;
   file_sha256: string | null;
+  workspace_fingerprint: string | null;
   validator_id: string | null;
+  validator_authority: string | null;
   command_json: string | null;
   exit_code: number | null;
   verdict: string | null;
@@ -83,6 +98,31 @@ interface EvidenceRow {
   created_at: string;
 }
 
+interface AnchorRecord {
+  readonly contract_id: string;
+  readonly seq: number;
+  readonly head_hash: string;
+  readonly row_count: number;
+  readonly timestamp: string;
+}
+
+export interface RepoGravitasConfig {
+  readonly validators?: readonly ContractValidator[];
+}
+
+export function loadRepoGravitasConfig(repoRoot: string): RepoGravitasConfig {
+  const cfgPath = path.join(repoRoot, '.gravitas.json');
+  if (!fs.existsSync(cfgPath)) {
+    return {};
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as RepoGravitasConfig;
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
 function safeParseJson<T>(raw: string | null, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -90,6 +130,22 @@ function safeParseJson<T>(raw: string | null, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function computeContractHash(fields: {
+  contract_id: string;
+  session_id: string;
+  objective: string;
+  mode: GravitasMode;
+  effort_profile: EffortProfile;
+  allowed_write_scope: readonly string[];
+  forbidden_scope: readonly string[];
+  acceptance_criteria: readonly AcceptanceCriterion[];
+  required_validators: readonly string[];
+  validators: readonly ContractValidator[];
+  repo_root: string;
+}): string {
+  return sha256Hex(fields);
 }
 
 function rowToContract(row: ContractRow): TaskContract {
@@ -105,6 +161,8 @@ function rowToContract(row: ContractRow): TaskContract {
     required_validators: safeParseJson<string[]>(row.required_validators_json, []),
     validators: safeParseJson<ContractValidator[]>(row.validators_json, []),
     repo_root: row.repo_root,
+    contract_hash: row.contract_hash,
+    frozen: row.frozen !== 0,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -120,7 +178,9 @@ function rowToEvidence(row: EvidenceRow): EvidenceEntry {
     kind: row.kind as EvidenceKind,
     target_paths: safeParseJson<string[]>(row.target_paths_json, []),
     file_sha256: row.file_sha256,
+    workspace_fingerprint: row.workspace_fingerprint,
     validator_id: row.validator_id,
+    validator_authority: (row.validator_authority as ValidatorAuthority | null) ?? null,
     command: row.command_json ? safeParseJson<string[]>(row.command_json, []) : null,
     exit_code: row.exit_code,
     verdict: (row.verdict as Verdict | null) ?? null,
@@ -133,10 +193,28 @@ function rowToEvidence(row: EvidenceRow): EvidenceEntry {
 
 export class GravitasStore {
   private readonly db: BetterSqliteDb;
+  private readonly anchorLogPath: string;
 
-  constructor(db: BetterSqliteDb) {
+  constructor(db: BetterSqliteDb, options: GravitasStoreOptions = {}) {
     this.db = db;
+    if (options.anchorLogPath) {
+      this.anchorLogPath = options.anchorLogPath;
+    } else {
+      const dbName = (db as unknown as { name?: string }).name;
+      if (!dbName || dbName === ':memory:') {
+        this.anchorLogPath = path.join(
+          os.tmpdir(),
+          `gravitas-anchors-${process.pid}-${crypto.randomUUID().slice(0, 8)}.jsonl`,
+        );
+      } else {
+        this.anchorLogPath = path.join(getAseHome(), 'gravitas-anchors.jsonl');
+      }
+    }
     this.ensureSchema();
+  }
+
+  getAnchorLogPath(): string {
+    return this.anchorLogPath;
   }
 
   private ensureSchema(): void {
@@ -153,6 +231,9 @@ export class GravitasStore {
         required_validators_json TEXT NOT NULL,
         validators_json TEXT NOT NULL,
         repo_root TEXT NOT NULL,
+        contract_hash TEXT NOT NULL DEFAULT '',
+        genesis_hash TEXT NOT NULL DEFAULT '',
+        frozen INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -169,7 +250,9 @@ export class GravitasStore {
         kind TEXT NOT NULL,
         target_paths_json TEXT NOT NULL,
         file_sha256 TEXT,
+        workspace_fingerprint TEXT,
         validator_id TEXT,
+        validator_authority TEXT,
         command_json TEXT,
         exit_code INTEGER,
         verdict TEXT,
@@ -191,6 +274,66 @@ export class GravitasStore {
         created_at TEXT NOT NULL
       );
     `);
+
+    // Idempotent column migrations for pre-existing tables
+    this.ensureColumn('gravitas_contracts', 'contract_hash', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('gravitas_contracts', 'genesis_hash', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('gravitas_contracts', 'frozen', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('gravitas_evidence', 'workspace_fingerprint', 'TEXT');
+    this.ensureColumn('gravitas_evidence', 'validator_authority', 'TEXT');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  private appendAnchor(record: AnchorRecord): void {
+    fs.mkdirSync(path.dirname(this.anchorLogPath), { recursive: true });
+    fs.appendFileSync(this.anchorLogPath, JSON.stringify(record) + '\n', 'utf8');
+  }
+
+  private readLatestAnchor(contractId: string): AnchorRecord | null {
+    if (!fs.existsSync(this.anchorLogPath)) {
+      return null;
+    }
+    const content = fs.readFileSync(this.anchorLogPath, 'utf8');
+    let latest: AnchorRecord | null = null;
+    for (const line of content.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as AnchorRecord;
+        if (parsed.contract_id === contractId) {
+          latest = parsed;
+        }
+      } catch {
+        // Malformed line cannot silently validate; ignore or fail
+      }
+    }
+    return latest;
+  }
+
+  private resolveDeclaredValidators(
+    repoRoot: string,
+    validators: readonly ContractValidator[],
+  ): ContractValidator[] {
+    const repoConfig = loadRepoGravitasConfig(repoRoot);
+    const repoValidators = repoConfig.validators ?? [];
+
+    return validators.map((v) => {
+      const matchesRepo = repoValidators.find(
+        (rv) =>
+          rv.id === v.id &&
+          JSON.stringify(rv.command) === JSON.stringify(v.command),
+      );
+      if (matchesRepo) {
+        return { ...v, authority: 'repo-config' };
+      }
+      return { ...v, authority: v.authority ?? 'agent-defined' };
+    });
   }
 
   createContract(input: CreateContractInput): TaskContract {
@@ -198,6 +341,29 @@ export class GravitasStore {
     const sessionId = input.session_id?.trim() || contractId;
     const mode = normalizeMode(input.mode ?? 'implement');
     const effortProfile: EffortProfile = input.effort_profile ?? 'balanced';
+    const allowedWriteScope = [...(input.allowed_write_scope ?? [])];
+    const forbiddenScope = [...(input.forbidden_scope ?? [])];
+    const acceptanceCriteria = [...(input.acceptance_criteria ?? [])];
+    const requiredValidators = [...(input.required_validators ?? [])];
+    const validators = this.resolveDeclaredValidators(
+      input.repo_root,
+      input.validators ?? [],
+    );
+
+    const contractHash = computeContractHash({
+      contract_id: contractId,
+      session_id: sessionId,
+      objective: input.objective,
+      mode,
+      effort_profile: effortProfile,
+      allowed_write_scope: allowedWriteScope,
+      forbidden_scope: forbiddenScope,
+      acceptance_criteria: acceptanceCriteria,
+      required_validators: requiredValidators,
+      validators,
+      repo_root: input.repo_root,
+    });
+
     const now = new Date().toISOString();
 
     this.db
@@ -206,8 +372,8 @@ export class GravitasStore {
           contract_id, session_id, objective, mode, effort_profile,
           allowed_write_scope_json, forbidden_scope_json,
           acceptance_criteria_json, required_validators_json, validators_json,
-          repo_root, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          repo_root, contract_hash, genesis_hash, frozen, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       )
       .run(
         contractId,
@@ -215,12 +381,14 @@ export class GravitasStore {
         input.objective,
         mode,
         effortProfile,
-        JSON.stringify(input.allowed_write_scope ?? []),
-        JSON.stringify(input.forbidden_scope ?? []),
-        JSON.stringify(input.acceptance_criteria ?? []),
-        JSON.stringify(input.required_validators ?? []),
-        JSON.stringify(input.validators ?? []),
+        JSON.stringify(allowedWriteScope),
+        JSON.stringify(forbiddenScope),
+        JSON.stringify(acceptanceCriteria),
+        JSON.stringify(requiredValidators),
+        JSON.stringify(validators),
         input.repo_root,
+        contractHash,
+        contractHash,
         now,
         now,
       );
@@ -235,8 +403,15 @@ export class GravitasStore {
   getContract(contractId: string): TaskContract | null {
     const row = this.db
       .prepare('SELECT * FROM gravitas_contracts WHERE contract_id = ?')
-      .get(contractId) as ContractRow | undefined;
+      .get(contractId) as unknown as ContractRow | undefined;
     return row ? rowToContract(row) : null;
+  }
+
+  private getContractRow(contractId: string): ContractRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM gravitas_contracts WHERE contract_id = ?')
+      .get(contractId) as unknown as ContractRow | undefined;
+    return row ?? null;
   }
 
   listContracts(limit = 20): TaskContract[] {
@@ -246,15 +421,42 @@ export class GravitasStore {
     return rows.map(rowToContract);
   }
 
-  updateContractMode(contractId: string, mode: unknown): TaskContract {
-    const normalized = normalizeMode(mode);
-    const now = new Date().toISOString();
-    const res = this.db
-      .prepare('UPDATE gravitas_contracts SET mode = ?, updated_at = ? WHERE contract_id = ?')
-      .run(normalized, now, contractId);
-    if (res.changes === 0) {
+  updateContractMode(
+    contractId: string,
+    mode: unknown,
+    options: { userApproved?: boolean } = {},
+  ): TaskContract {
+    const row = this.getContractRow(contractId);
+    if (!row) {
       throw new Error(`Contract not found: ${contractId}`);
     }
+    if (row.frozen !== 0 && !options.userApproved) {
+      throw new Error(
+        `CONTRACT_FROZEN: contract ${contractId} is frozen. Create a new contract or pass user_approved=true.`,
+      );
+    }
+
+    const existing = rowToContract(row);
+    const normalized = normalizeMode(mode);
+    const updatedHash = computeContractHash({
+      contract_id: existing.contract_id,
+      session_id: existing.session_id,
+      objective: existing.objective,
+      mode: normalized,
+      effort_profile: existing.effort_profile,
+      allowed_write_scope: existing.allowed_write_scope,
+      forbidden_scope: existing.forbidden_scope,
+      acceptance_criteria: existing.acceptance_criteria,
+      required_validators: existing.required_validators,
+      validators: existing.validators,
+      repo_root: existing.repo_root,
+    });
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE gravitas_contracts SET mode = ?, contract_hash = ?, updated_at = ? WHERE contract_id = ?',
+      )
+      .run(normalized, updatedHash, now, contractId);
     return this.getContract(contractId)!;
   }
 
@@ -262,21 +464,44 @@ export class GravitasStore {
     contractId: string,
     allowedWriteScope: readonly string[],
     forbiddenScope?: readonly string[],
+    options: { userApproved?: boolean } = {},
   ): TaskContract {
-    const existing = this.getContract(contractId);
-    if (!existing) {
+    const row = this.getContractRow(contractId);
+    if (!row) {
       throw new Error(`Contract not found: ${contractId}`);
     }
+    if (row.frozen !== 0 && !options.userApproved) {
+      throw new Error(
+        `CONTRACT_FROZEN: contract ${contractId} is frozen. Create a new contract or pass user_approved=true.`,
+      );
+    }
+
+    const existing = rowToContract(row);
+    const nextForbidden = forbiddenScope ?? existing.forbidden_scope;
+    const updatedHash = computeContractHash({
+      contract_id: existing.contract_id,
+      session_id: existing.session_id,
+      objective: existing.objective,
+      mode: existing.mode,
+      effort_profile: existing.effort_profile,
+      allowed_write_scope: allowedWriteScope,
+      forbidden_scope: nextForbidden,
+      acceptance_criteria: existing.acceptance_criteria,
+      required_validators: existing.required_validators,
+      validators: existing.validators,
+      repo_root: existing.repo_root,
+    });
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE gravitas_contracts
-         SET allowed_write_scope_json = ?, forbidden_scope_json = ?, updated_at = ?
+         SET allowed_write_scope_json = ?, forbidden_scope_json = ?, contract_hash = ?, updated_at = ?
          WHERE contract_id = ?`,
       )
       .run(
         JSON.stringify(allowedWriteScope),
-        JSON.stringify(forbiddenScope ?? existing.forbidden_scope),
+        JSON.stringify(nextForbidden),
+        updatedHash,
         now,
         contractId,
       );
@@ -303,8 +528,8 @@ export class GravitasStore {
 
   appendEvidence(input: AppendEvidenceInput): EvidenceEntry {
     const tx = this.db.transaction(() => {
-      const contract = this.getContract(input.contract_id);
-      if (!contract) {
+      const contractRow = this.getContractRow(input.contract_id);
+      if (!contractRow) {
         throw new Error(`Contract not found: ${input.contract_id}`);
       }
 
@@ -316,11 +541,18 @@ export class GravitasStore {
         .get(input.contract_id) as { seq: number; entry_hash: string } | undefined;
 
       const seq = last ? last.seq + 1 : 1;
-      const prevHash = last ? last.entry_hash : getGenesisHash();
+      const prevHash = last ? last.entry_hash : contractRow.genesis_hash;
       const createdAt = new Date().toISOString();
       const targetPaths = [...(input.target_paths ?? [])];
       const command = input.command ? [...input.command] : null;
       const excerpt = input.output_excerpt ? input.output_excerpt.slice(0, 4000) : null;
+      const allowedScope = safeParseJson<string[]>(contractRow.allowed_write_scope_json, []);
+      const workspaceFp =
+        input.workspace_fingerprint !== undefined
+          ? input.workspace_fingerprint
+          : input.kind === 'validator'
+            ? computeWorkspaceFingerprint(contractRow.repo_root, allowedScope)
+            : null;
 
       const payload = {
         contract_id: input.contract_id,
@@ -329,7 +561,9 @@ export class GravitasStore {
         kind: input.kind,
         target_paths: targetPaths,
         file_sha256: input.file_sha256 ?? null,
+        workspace_fingerprint: workspaceFp,
         validator_id: input.validator_id ?? null,
+        validator_authority: input.validator_authority ?? null,
         command,
         exit_code: input.exit_code ?? null,
         verdict: input.verdict ?? null,
@@ -344,9 +578,10 @@ export class GravitasStore {
         .prepare(
           `INSERT INTO gravitas_evidence (
             contract_id, seq, prev_hash, entry_hash, kind,
-            target_paths_json, file_sha256, validator_id, command_json,
+            target_paths_json, file_sha256, workspace_fingerprint,
+            validator_id, validator_authority, command_json,
             exit_code, verdict, output_excerpt, fingerprint, resolution_note, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.contract_id,
@@ -356,7 +591,9 @@ export class GravitasStore {
           input.kind,
           JSON.stringify(targetPaths),
           payload.file_sha256,
+          payload.workspace_fingerprint,
           payload.validator_id,
+          payload.validator_authority,
           command ? JSON.stringify(command) : null,
           payload.exit_code,
           payload.verdict,
@@ -372,7 +609,15 @@ export class GravitasStore {
       return rowToEvidence(row);
     });
 
-    return tx();
+    const entry = tx();
+    this.appendAnchor({
+      contract_id: input.contract_id,
+      seq: entry.seq,
+      head_hash: entry.entry_hash,
+      row_count: entry.seq,
+      timestamp: entry.created_at,
+    });
+    return entry;
   }
 
   listEvidence(contractId: string): EvidenceEntry[] {
@@ -382,13 +627,39 @@ export class GravitasStore {
     return rows.map(rowToEvidence);
   }
 
-  verifyChain(contractId: string): { valid: boolean; head_hash: string; length: number; broken_at_seq: number | null } {
+  verifyChain(contractId: string): {
+    valid: boolean;
+    anchor_valid: boolean;
+    head_hash: string;
+    length: number;
+    broken_at_seq: number | null;
+    reason?: string;
+  } {
+    const contractRow = this.getContractRow(contractId);
+    if (!contractRow) {
+      return {
+        valid: false,
+        anchor_valid: false,
+        head_hash: '',
+        length: 0,
+        broken_at_seq: null,
+        reason: 'contract-not-found',
+      };
+    }
+
     const entries = this.listEvidence(contractId);
-    let expectedPrev = getGenesisHash();
+    let expectedPrev = contractRow.genesis_hash;
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       if (e.seq !== i + 1 || e.prev_hash !== expectedPrev) {
-        return { valid: false, head_hash: expectedPrev, length: entries.length, broken_at_seq: e.seq };
+        return {
+          valid: false,
+          anchor_valid: false,
+          head_hash: expectedPrev,
+          length: entries.length,
+          broken_at_seq: e.seq,
+          reason: 'sequence-or-prev-hash-mismatch',
+        };
       }
       const recomputed = sha256Hex({
         contract_id: e.contract_id,
@@ -397,7 +668,9 @@ export class GravitasStore {
         kind: e.kind,
         target_paths: e.target_paths,
         file_sha256: e.file_sha256,
+        workspace_fingerprint: e.workspace_fingerprint,
         validator_id: e.validator_id,
+        validator_authority: e.validator_authority,
         command: e.command,
         exit_code: e.exit_code,
         verdict: e.verdict,
@@ -407,24 +680,63 @@ export class GravitasStore {
         created_at: e.created_at,
       });
       if (recomputed !== e.entry_hash) {
-        return { valid: false, head_hash: expectedPrev, length: entries.length, broken_at_seq: e.seq };
+        return {
+          valid: false,
+          anchor_valid: false,
+          head_hash: expectedPrev,
+          length: entries.length,
+          broken_at_seq: e.seq,
+          reason: 'entry-hash-tampered',
+        };
       }
       expectedPrev = e.entry_hash;
     }
-    return { valid: true, head_hash: expectedPrev, length: entries.length, broken_at_seq: null };
+
+    const latestAnchor = this.readLatestAnchor(contractId);
+    let anchorValid = true;
+    let anchorReason: string | undefined;
+
+    if (entries.length === 0) {
+      if (latestAnchor !== null) {
+        anchorValid = false;
+        anchorReason = `table truncated: anchor expected ${latestAnchor.row_count} rows`;
+      }
+    } else if (!latestAnchor) {
+      anchorValid = false;
+      anchorReason = 'missing external anchor log entry';
+    } else if (
+      latestAnchor.row_count !== entries.length ||
+      latestAnchor.head_hash !== expectedPrev
+    ) {
+      anchorValid = false;
+      anchorReason = `anchor mismatch: expected rows=${latestAnchor.row_count} head=${latestAnchor.head_hash.slice(0, 12)}, got rows=${entries.length} head=${expectedPrev.slice(0, 12)}`;
+    }
+
+    return {
+      valid: anchorValid,
+      anchor_valid: anchorValid,
+      head_hash: expectedPrev,
+      length: entries.length,
+      broken_at_seq: anchorValid ? null : entries.length,
+      ...(anchorReason ? { reason: anchorReason } : {}),
+    };
   }
 
-  getReadPaths(contractId: string): Set<string> {
+  getReadFileHashes(contractId: string): Map<string, string | null> {
     const entries = this.listEvidence(contractId);
-    const reads = new Set<string>();
+    const reads = new Map<string, string | null>();
     for (const e of entries) {
       if (e.kind === 'read') {
         for (const p of e.target_paths) {
-          reads.add(p);
+          reads.set(p, e.file_sha256);
         }
       }
     }
     return reads;
+  }
+
+  getReadPaths(contractId: string): Set<string> {
+    return new Set(this.getReadFileHashes(contractId).keys());
   }
 
   getActiveFailedFingerprints(contractId: string): Set<string> {
@@ -449,6 +761,11 @@ export class GravitasStore {
 
     const chain = this.verifyChain(contractId);
     const entries = this.listEvidence(contractId);
+    const currentWorkspaceFp = computeWorkspaceFingerprint(
+      contract.repo_root,
+      contract.allowed_write_scope,
+    );
+
     let lastMutationSeq = 0;
     const latestValidatorById = new Map<string, EvidenceEntry>();
 
@@ -461,22 +778,41 @@ export class GravitasStore {
       }
     }
 
+    const isValidatorStale = (entry: EvidenceEntry): boolean => {
+      if (entry.seq < lastMutationSeq) return true;
+      if (entry.workspace_fingerprint !== null && entry.workspace_fingerprint !== currentWorkspaceFp) {
+        return true;
+      }
+      return false;
+    };
+
+    let hasAgentDefinedValidators = false;
+
     const criteriaStatus: CriterionStatus[] = contract.acceptance_criteria.map((c) => {
       const latest = latestValidatorById.get(c.validator_id);
+      const declared = contract.validators.find((v) => v.id === c.validator_id);
+      const authority: ValidatorAuthority =
+        latest?.validator_authority ?? declared?.authority ?? 'agent-defined';
+      if (authority === 'agent-defined') {
+        hasAgentDefinedValidators = true;
+      }
+
       if (!latest) {
         return {
           id: c.id,
           description: c.description,
           validator_id: c.validator_id,
+          authority,
           status: 'MISSING',
           evidence_seq: null,
         };
       }
-      if (latest.seq < lastMutationSeq) {
+      if (isValidatorStale(latest)) {
         return {
           id: c.id,
           description: c.description,
           validator_id: c.validator_id,
+          authority,
           status: 'STALE',
           evidence_seq: latest.seq,
         };
@@ -485,6 +821,7 @@ export class GravitasStore {
         id: c.id,
         description: c.description,
         validator_id: c.validator_id,
+        authority,
         status: latest.verdict === 'PASS' ? 'PASS' : 'FAIL',
         evidence_seq: latest.seq,
       };
@@ -493,7 +830,13 @@ export class GravitasStore {
     const missingValidators: string[] = [];
     for (const reqId of contract.required_validators) {
       const latest = latestValidatorById.get(reqId);
-      if (!latest || latest.seq < lastMutationSeq || latest.verdict !== 'PASS') {
+      const declared = contract.validators.find((v) => v.id === reqId);
+      const authority: ValidatorAuthority =
+        latest?.validator_authority ?? declared?.authority ?? 'agent-defined';
+      if (authority === 'agent-defined') {
+        hasAgentDefinedValidators = true;
+      }
+      if (!latest || isValidatorStale(latest) || latest.verdict !== 'PASS') {
         missingValidators.push(reqId);
       }
     }
@@ -502,7 +845,9 @@ export class GravitasStore {
 
     const reasons: string[] = [];
     if (!chain.valid) {
-      reasons.push(`evidence chain broken at seq=${chain.broken_at_seq}`);
+      reasons.push(
+        `evidence chain invalid (${chain.reason ?? `broken at seq=${chain.broken_at_seq}`})`,
+      );
     }
     const badCriteria = criteriaStatus.filter((c) => c.status !== 'PASS');
     if (badCriteria.length > 0) {
@@ -518,16 +863,29 @@ export class GravitasStore {
     }
 
     const verdict: Verdict = reasons.length === 0 ? 'PASS' : 'FAIL';
-    const reason = verdict === 'PASS' ? 'All criteria and validators have fresh PASS evidence.' : reasons.join('; ');
+    const baseReason =
+      verdict === 'PASS'
+        ? 'All criteria and validators have fresh PASS evidence.'
+        : reasons.join('; ');
+    const authorityNote = hasAgentDefinedValidators ? ' [agent-defined validators]' : '';
+    const formattedVerdict =
+      verdict === 'PASS'
+        ? `VERDICT: PASS${authorityNote}`
+        : `VERDICT: FAIL${authorityNote} -- ${baseReason}`;
 
     return {
       contract_id: contractId,
+      contract_hash: contract.contract_hash,
       verdict,
-      formatted_verdict: verdict === 'PASS' ? 'VERDICT: PASS' : `VERDICT: FAIL -- ${reason}`,
-      reason,
+      formatted_verdict: formattedVerdict,
+      reason: baseReason,
       chain_valid: chain.valid,
       chain_head_hash: chain.head_hash,
+      chain_row_count: chain.length,
+      anchor_valid: chain.anchor_valid,
       last_mutation_seq: lastMutationSeq,
+      workspace_fingerprint: currentWorkspaceFp,
+      has_agent_defined_validators: hasAgentDefinedValidators,
       criteria_status: criteriaStatus,
       missing_validators: missingValidators,
       unresolved_failures: unresolvedFailures,

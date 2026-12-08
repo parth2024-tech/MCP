@@ -26,6 +26,7 @@ catch (_) { }
 const Container_1 = require("./src/core/Container");
 const redis_service_1 = require("./src/services/redis-service");
 const dead_letter_queue_1 = require("./src/services/dead-letter-queue");
+const gravitas_store_1 = require("./src/services/gravitas/gravitas-store");
 const loop_store_1 = require("./src/services/loop/loop-store");
 const recovery_1 = require("./src/services/loop/recovery");
 const memory_guard_1 = require("./src/utils/memory-guard");
@@ -115,6 +116,7 @@ const spokeManager = new SpokeManager();
 const redisService = new redis_service_1.RedisService();
 const dlq = new dead_letter_queue_1.DeadLetterQueue();
 const loopStore = new loop_store_1.LoopStore(orchestrationDb.getDB());
+const gravitasStore = new gravitas_store_1.GravitasStore(orchestrationDb.getDB());
 const serviceRegistry = new service_registry_1.ServiceRegistry(container);
 if (loopStore.listRunningRuns().length > 0) {
     (0, recovery_1.reconcileOrphanedLoops)({ store: loopStore, orchestrationDb, dlq })
@@ -151,6 +153,7 @@ container.register('Metrics', metrics);
 container.register('SessionToolCache', new (require('./src/core/Cache').SessionToolCache)());
 container.register('DeadLetterQueue', dlq);
 container.register('LoopStore', loopStore);
+container.register('GravitasStore', gravitasStore);
 container.register('ServiceRegistry', serviceRegistry);
 // Start Watchdogs & Monitoring (OpenHands-inspired resilience)
 (0, memory_guard_1.startMemoryMonitoring)(container);

@@ -2,51 +2,19 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+const CircuitBreaker = require('./circuit-breaker');
+const { getRepoRoot } = require('../utils/ase-home');
 const { logger } = require('../utils/logger');
 const metrics = require('../utils/metrics');
-
-// ─── Timeout configuration ─────────────────────────────────────────────────
-//
-// Why every spoke operation needs a timeout:
-//
-//   client.connect() — spawns the spoke process (e.g. `npx -y ...`) and waits
-//   for the MCP handshake. If npm is slow or the network is unreachable, this
-//   blocks indefinitely. The server startup call is fire-and-forget, so a hang
-//   here doesn't block the server — but it does leave a Promise that never
-//   settles, and the spoke slot is never populated, so all callTool() calls
-//   throw "not connected" immediately (good). However the spoke restart loop
-//   (onClose) keeps retrying indefinitely, each time spawning a new npx process.
-//
-//   client.listTools() / client.callTool() — the spoke process may have died
-//   without triggering onClose (e.g. zombie process, OS pipe buffering). The
-//   underlying stdio transport then blocks on read() indefinitely. Without a
-//   timeout, every listAggregatedTools() call during the server's ListTools
-//   handler hangs, which blocks Antigravity's own tool dispatch loop for as
-//   long as the hang lasts — which is why `invoke_tool { list_pages }` shows
-//   "Working." for 10+ minutes. The call isn't hanging in the tool handler
-//   itself; it's hanging in the ListTools response that runs before dispatch.
-//
-// Timeouts used:
-//   CONNECT_TIMEOUT_MS  — maximum time to wait for a spoke to handshake on startup
-//   CALL_TIMEOUT_MS     — maximum time for any listTools() or callTool() call
-//   RESTART_DELAY_MS    — delay before attempting a spoke restart after disconnect
 
 const CONNECT_TIMEOUT_MS = parseInt(process.env.ASE_SPOKE_CONNECT_TIMEOUT_MS || '15000', 10);
 const CALL_TIMEOUT_MS    = parseInt(process.env.ASE_SPOKE_CALL_TIMEOUT_MS    || '30000', 10);
 const RESTART_DELAY_MS   = parseInt(process.env.ASE_SPOKE_RESTART_DELAY_MS   || '5000',  10);
 const MAX_RESTART_ATTEMPTS = parseInt(process.env.ASE_SPOKE_MAX_RESTART_ATTEMPTS || '5', 10);
+const DEFAULT_IDLE_TIMEOUT_MS = parseInt(process.env.ASE_SPOKE_IDLE_TIMEOUT_MS || '120000', 10);
 
-/**
- * Race a promise against a timeout.
- * @template T
- * @param {Promise<T>} promise
- * @param {number} ms
- * @param {string} label  — included in the error message for diagnostics
- * @returns {Promise<T>}
- */
 function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -63,7 +31,12 @@ class SpokeManager {
   constructor(configPath, mockConfig = null) {
     this.spokes = new Map();
     this._restartCounts = new Map();
-    this.configPath = configPath || path.join(process.cwd(), 'spokes.json');
+    this._inFlightStarts = new Map();
+    this._idleTimers = new Map();
+    this._intentionalCloses = new Set();
+    this._breakers = new Map();
+    this._repoRoot = getRepoRoot();
+    this.configPath = configPath || path.join(this._repoRoot, 'spokes.json');
     this.config = mockConfig || this._loadConfig();
   }
 
@@ -79,12 +52,105 @@ class SpokeManager {
     return {};
   }
 
+  getSpokeConfig(name) {
+    return this.config[name] || null;
+  }
+
+  _getBreaker(name) {
+    let breaker = this._breakers.get(name);
+    if (!breaker) {
+      breaker = new CircuitBreaker({
+        failureThreshold: 3,
+        recoveryMs: 60_000,
+        serviceName: `spoke:${name}`
+      });
+      this._breakers.set(name, breaker);
+    }
+    return breaker;
+  }
+
+  _clearIdleTimer(name) {
+    const existing = this._idleTimers.get(name);
+    if (existing) {
+      clearTimeout(existing);
+      this._idleTimers.delete(name);
+    }
+  }
+
+  _touchIdleTimer(name) {
+    this._clearIdleTimer(name);
+    const config = this.config[name];
+    if (!config || !config.lazy) return;
+    const idleMs = typeof config.idleTimeoutMs === 'number'
+      ? config.idleTimeoutMs
+      : DEFAULT_IDLE_TIMEOUT_MS;
+    if (idleMs <= 0) return;
+
+    const timer = setTimeout(() => {
+      this._closeIdleSpoke(name);
+    }, idleMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this._idleTimers.set(name, timer);
+  }
+
+  _closeIdleSpoke(name) {
+    this._clearIdleTimer(name);
+    const spoke = this.spokes.get(name);
+    if (!spoke) return;
+
+    this._intentionalCloses.add(name);
+    this.spokes.delete(name);
+    try {
+      spoke.transport?.close?.();
+    } catch (_) {
+      // ignore transport close errors on idle teardown
+    }
+    metrics.increment('spoke.idle_closed', { service: name });
+    logger.info('SpokeManager', `Spoke '${name}' closed after idle timeout.`);
+  }
+
   async initialize() {
-    const promises = Object.entries(this.config).map(([name, config]) =>
+    const eagerEntries = Object.entries(this.config).filter(([, cfg]) => !cfg.lazy);
+    const lazyCount = Object.keys(this.config).length - eagerEntries.length;
+
+    const promises = eagerEntries.map(([name, config]) =>
       this._startSpoke(name, config)
     );
     await Promise.allSettled(promises);
-    logger.info('SpokeManager', `Initialized ${this.spokes.size} spokes`);
+    logger.info('SpokeManager', `Initialized ${this.spokes.size} eager spokes (${lazyCount} lazy spokes deferred)`);
+  }
+
+  async _ensureSpokeStarted(name) {
+    const existing = this.spokes.get(name);
+    if (existing && existing.status === 'connected') {
+      return existing;
+    }
+
+    const config = this.config[name];
+    if (!config) {
+      throw new Error(`Spoke '${name}' is not connected or doesn't exist.`);
+    }
+    if (!config.lazy) {
+      throw new Error(`Spoke '${name}' is not connected or doesn't exist.`);
+    }
+
+    if (this._inFlightStarts.has(name)) {
+      await this._inFlightStarts.get(name);
+    } else {
+      const startPromise = this._startSpoke(name, config).finally(() => {
+        this._inFlightStarts.delete(name);
+      });
+      this._inFlightStarts.set(name, startPromise);
+      await startPromise;
+    }
+
+    const started = this.spokes.get(name);
+    if (!started || started.status !== 'connected') {
+      throw new Error(`Spoke '${name}' failed to connect.`);
+    }
+    return started;
   }
 
   async _startSpoke(name, config) {
@@ -92,16 +158,13 @@ class SpokeManager {
       const transport = this._createTransport(config);
       const client    = this._createClient();
 
-      // Fix: connect with a hard timeout.
-      // Without this, `npx -y <package>` hangs if npm is slow or offline,
-      // causing the spoke slot to remain empty forever and triggering
-      // infinite restart loops that each spawn a new orphaned npx process.
       await withTimeout(
         client.connect(transport),
         CONNECT_TIMEOUT_MS,
         `spoke '${name}' connect (${config.command} ${(config.args || []).join(' ')})`
       );
 
+      this._intentionalCloses.delete(name);
       this.spokes.set(name, {
         client,
         transport,
@@ -109,20 +172,33 @@ class SpokeManager {
         status: 'connected'
       });
 
-      this._restartCounts.set(name, 0); // Reset restart counter on success
+      this._restartCounts.set(name, 0);
+      if (config.lazy) {
+        this._touchIdleTimer(name);
+      }
       logger.info('SpokeManager', `Spoke '${name}' connected successfully.`);
 
-      // Auto-restart on disconnect
       transport.onClose = () => {
+        this._clearIdleTimer(name);
+        if (this._intentionalCloses.has(name)) {
+          this._intentionalCloses.delete(name);
+          this.spokes.delete(name);
+          return;
+        }
+
         const attempts = (this._restartCounts.get(name) || 0) + 1;
         this._restartCounts.set(name, attempts);
-
         this.spokes.delete(name);
 
         if (attempts > MAX_RESTART_ATTEMPTS) {
           logger.error('SpokeManager', `Spoke '${name}' disconnected. Max restart attempts (${MAX_RESTART_ATTEMPTS}) reached. Marking as permanently failed.`);
           this.spokes.set(name, { status: 'failed', config });
           metrics.increment('spoke.restart_exhausted', { service: name });
+          return;
+        }
+
+        if (config.lazy) {
+          logger.warn('SpokeManager', `Lazy spoke '${name}' disconnected; will respawn on next call.`);
           return;
         }
 
@@ -134,75 +210,87 @@ class SpokeManager {
 
     } catch (err) {
       logger.error('SpokeManager', `Failed to start spoke '${name}': ${err.message}`);
-      // Spoke remains absent from this.spokes — callTool() will throw "not connected"
-      // which is a clean, immediate error rather than a silent hang.
     }
+  }
+
+  _filterAndPrefixTools(name, config, rawTools) {
+    const allowed = Array.isArray(config?.allowedTools) ? new Set(config.allowedTools) : null;
+    return rawTools
+      .filter((tool) => !allowed || allowed.has(tool.name))
+      .map((tool) => ({
+        ...tool,
+        name: `${name}__${tool.name}`,
+        _originalName: tool.name,
+        _spoke: name
+      }));
   }
 
   async listAggregatedTools() {
     const allTools = [];
+
+    // Connected spokes: query live tool descriptors
     for (const [name, spoke] of this.spokes.entries()) {
       if (spoke.status !== 'connected') continue;
       try {
-        // Fix: list tools with a hard timeout.
-        // A zombie spoke process (died but onClose not yet fired) leaves the
-        // stdio transport blocked on read(). Without a timeout, this call hangs
-        // indefinitely, which blocks the MCP ListTools handler, which blocks
-        // every subsequent tool dispatch in the host agent.
         const response = await withTimeout(
           spoke.client.listTools(),
           CALL_TIMEOUT_MS,
           `spoke '${name}' listTools`
         );
-        const tools = response.tools.map(tool => ({
-          ...tool,
-          name: `${name}__${tool.name}`,
-          _originalName: tool.name,
-          _spoke: name
-        }));
-        allTools.push(...tools);
+        allTools.push(...this._filterAndPrefixTools(name, spoke.config, response.tools || []));
       } catch (err) {
         logger.error('SpokeManager',
-          `Failed to list tools for spoke '${name}': ${err.message}. ` +
-          `Marking spoke as degraded.`
+          `Failed to list tools for spoke '${name}': ${err.message}. Marking spoke as degraded.`
         );
-        // Mark the spoke degraded so subsequent calls fail fast until it recovers.
         if (spoke) spoke.status = 'degraded';
       }
     }
+
+    // Disconnected lazy spokes: return declared read-only descriptors without spawning
+    for (const [name, config] of Object.entries(this.config)) {
+      if (!config.lazy) continue;
+      const live = this.spokes.get(name);
+      if (live && live.status === 'connected') continue;
+      const declared = Array.isArray(config.declaredTools) ? config.declaredTools : [];
+      if (declared.length > 0) {
+        allTools.push(...this._filterAndPrefixTools(name, config, declared));
+      }
+    }
+
     return allTools;
   }
 
   async callTool(prefixedName, args) {
-    // Expected format: spokeName__toolName
     const match = prefixedName.match(/^([a-zA-Z0-9_-]+)__(.+)$/);
     if (!match) {
       throw new Error(`Invalid proxy tool name format: ${prefixedName}`);
     }
 
     const [, spokeName, originalName] = match;
-    const spoke = this.spokes.get(spokeName);
+    const config = this.config[spokeName];
 
-    if (!spoke || spoke.status !== 'connected') {
-      throw new Error(`Spoke '${spokeName}' is not connected or doesn't exist.`);
+    if (config && Array.isArray(config.allowedTools) && !config.allowedTools.includes(originalName)) {
+      throw new Error(`Tool '${originalName}' is not allowed on spoke '${spokeName}' (blocked by read-only allowlist).`);
     }
 
-    // Fix: call tool with a hard timeout.
-    // Same zombie-spoke problem as listTools: without a timeout, a dead spoke
-    // process causes callTool() to block indefinitely on the stdio read.
+    const spoke = await this._ensureSpokeStarted(spokeName);
+    this._touchIdleTimer(spokeName);
+
+    const breaker = this._getBreaker(spokeName);
     try {
-      const result = await withTimeout(
-        spoke.client.callTool({ name: originalName, arguments: args }),
-        CALL_TIMEOUT_MS,
-        `spoke '${spokeName}' callTool '${originalName}'`
+      const result = await breaker.call(() =>
+        withTimeout(
+          spoke.client.callTool({ name: originalName, arguments: args }),
+          CALL_TIMEOUT_MS,
+          `spoke '${spokeName}' callTool '${originalName}'`
+        )
       );
+      this._touchIdleTimer(spokeName);
       return result;
     } catch (err) {
-      // If the call timed out, mark the spoke degraded.
       if (err.message.includes('Timed out')) {
         logger.warn('SpokeManager',
-          `callTool timed out for spoke '${spokeName}' tool '${originalName}'. ` +
-          `Marking spoke as degraded.`
+          `callTool timed out for spoke '${spokeName}' tool '${originalName}'. Marking spoke as degraded.`
         );
         if (spoke) spoke.status = 'degraded';
       }
@@ -214,9 +302,18 @@ class SpokeManager {
     return this.spokes.get(name)?.client;
   }
 
+  _resolveCommand(command) {
+    if (!command || path.isAbsolute(command)) return command;
+    // Resolve relative paths (e.g. node_modules/.bin/api-anything) against repo root
+    if (command.includes('/') || command.includes('\\')) {
+      return path.resolve(this._repoRoot, command);
+    }
+    return command;
+  }
+
   _createTransport(config) {
     return new StdioClientTransport({
-      command: config.command,
+      command: this._resolveCommand(config.command),
       args: config.args || [],
       env: { ...process.env, ...(config.env || {}) }
     });
@@ -242,9 +339,11 @@ class SpokeManager {
 
   shutdown() {
     for (const [name, spoke] of this.spokes.entries()) {
+      this._clearIdleTimer(name);
+      this._intentionalCloses.add(name);
       try {
-        spoke.transport.close();
-      } catch (err) {
+        spoke.transport?.close?.();
+      } catch (_) {
         // ignore
       }
     }

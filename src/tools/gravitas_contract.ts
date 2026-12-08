@@ -16,6 +16,7 @@ const ValidatorSchema = z.object({
   command: z.array(z.string().min(1)).min(1),
   description: z.string().optional(),
   timeout_ms: z.number().int().min(500).max(300_000).optional(),
+  authority: z.enum(['repo-config', 'user-declared', 'agent-defined']).optional(),
 });
 
 const GravitasContractSchema = z.object({
@@ -31,6 +32,7 @@ const GravitasContractSchema = z.object({
   required_validators: z.array(z.string().trim().min(1)).optional(),
   validators: z.array(ValidatorSchema).optional(),
   repo_root: z.string().trim().min(1).optional(),
+  user_approved: z.boolean().optional().default(false),
   limit: z.number().int().min(1).max(100).optional(),
 });
 
@@ -39,7 +41,7 @@ type GravitasContractArgs = z.infer<typeof GravitasContractSchema>;
 export default class GravitasContractTool extends BaseTool<GravitasContractArgs> {
   name = 'gravitas_contract';
   description =
-    'Manage GRAVITAS task contracts (create, get, list, set_mode, update_scope) with explicit allowed_write_scope, acceptance_criteria, and required_validators.';
+    'Manage frozen GRAVITAS task contracts (create, get, list, set_mode, update_scope) with explicit allowed_write_scope, acceptance_criteria, and required_validators.';
   schema = GravitasContractSchema;
 
   protected async execute(args: GravitasContractArgs, context: ToolContext): Promise<unknown> {
@@ -82,7 +84,9 @@ export default class GravitasContractTool extends BaseTool<GravitasContractArgs>
         if (!args.contract_id || !args.mode) {
           throw new Error('contract_id and mode are required when action=set_mode');
         }
-        const contract = store.updateContractMode(args.contract_id, args.mode);
+        const contract = store.updateContractMode(args.contract_id, args.mode, {
+          userApproved: args.user_approved,
+        });
         return { success: true, contract };
       }
       case 'update_scope': {
@@ -93,6 +97,7 @@ export default class GravitasContractTool extends BaseTool<GravitasContractArgs>
           args.contract_id,
           args.allowed_write_scope,
           args.forbidden_scope,
+          { userApproved: args.user_approved },
         );
         return { success: true, contract };
       }

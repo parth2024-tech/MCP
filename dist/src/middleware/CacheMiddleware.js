@@ -74,7 +74,8 @@ class CacheMiddleware {
                 // Non-fatal: if dedupe check fails, proceed normally
             }
         }
-        const bypassSessionCache = NON_CACHEABLE_TOOLS.has(context.name);
+        // Spoke tools (`spoke__tool`) talk to external/stateful runtimes; never serve stale session cache.
+        const bypassSessionCache = NON_CACHEABLE_TOOLS.has(context.name) || context.name.includes('__');
         // ── Layer 2: In-session response cache ────────────────────────────────────
         const cache = context.container.resolve('SessionToolCache');
         if (!bypassSessionCache) {

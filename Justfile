@@ -15,6 +15,8 @@ verify:
     npx tsc --noEmit
     @echo "==> Running Test Suite..."
     npm test
+    @echo "==> Running Gravitas 90% Coverage & Attack/False-Positive Eval..."
+    @just gravitas-gate
     @echo "==> Running ASE Output Validation..."
     node tools/bin/ase-init --validate
     @echo "==> Running Report Validator Self-Test..."
@@ -83,6 +85,11 @@ lessons:
 # Run Section 11 report validator self-test
 test-report-validator:
     python3 scripts/validate_report.py --self-test
+
+# Run Gravitas test suite with 90% coverage threshold and attack/false-positive eval
+gravitas-gate:
+    npx vitest run tests/gravitas --coverage --coverage.include='src/services/gravitas/**/*.ts' --coverage.thresholds.lines=90 --coverage.thresholds.functions=90 --coverage.thresholds.statements=90
+    npx tsx evals/gravitas/run-eval.ts
 
 # Run Tier R skill routing evaluation against committed baseline
 eval-routing:
