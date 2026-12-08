@@ -37,11 +37,18 @@ const DEFAULT_ROLE_CAPABILITIES = {
         'fast_jev_compact',
         // GRAVITAS reliability runtime
         'gravitas_contract', 'gravitas_decide', 'gravitas_guard', 'gravitas_evidence', 'gravitas_verify',
+        // api-anything read-only spoke (explicit tool names; writes/login/learn_site remain blocked)
+        'api_anything__list_sites', 'api_anything__find_sites', 'api_anything__find_context',
+        'api_anything__list_operations', 'api_anything__call_operation', 'api_anything__call_batch',
+        'api_anything__get_result', 'api_anything__get_job', 'api_anything__site_status',
     ],
     reviewer: [
         'query_skills', 'query_skills_ranked', 'rag_query', 'get_project_prompt',
         'search_tools', 'get_metrics', 'read_native_transcript', 'get_health', 'get_loop_state',
         'gravitas_decide', 'gravitas_guard', 'gravitas_verify',
+        'api_anything__list_sites', 'api_anything__find_sites', 'api_anything__find_context',
+        'api_anything__list_operations', 'api_anything__call_operation', 'api_anything__call_batch',
+        'api_anything__get_result', 'api_anything__get_job', 'api_anything__site_status',
     ],
     audit: [
         'get_project_prompt', 'search_tools', 'get_metrics',
