@@ -567,7 +567,7 @@ export default class RunGoalLoopTool extends BaseTool<RunGoalLoopArgs> {
 
       // Transition into PLAN (iteration 1) ready for agent mutation step inside worktree_path
       const baselineFp = fingerprintError(baselineLayerA.rawError, sandbox.worktreePath);
-      store.transitionState({
+      const planRun = store.transitionState({
         runId,
         toState: 'PLAN',
         iteration: 1,
@@ -583,6 +583,8 @@ export default class RunGoalLoopTool extends BaseTool<RunGoalLoopArgs> {
         currentGitDiff: '',
         currentRawError: baselineLayerA.rawError,
         worktreePath: sandbox.worktreePath,
+        startedAtMs: planRun.createdAt,
+        deadlineAtMs: planRun.deadlineAt,
       });
 
       this.sessions.set(runId, {
@@ -1090,6 +1092,8 @@ export default class RunGoalLoopTool extends BaseTool<RunGoalLoopArgs> {
       currentGitDiff: currentDiff,
       currentRawError: rawError,
       worktreePath: wt,
+      startedAtMs: updatedRun.createdAt,
+      deadlineAtMs: updatedRun.deadlineAt,
     });
 
     return {

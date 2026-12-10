@@ -30,6 +30,9 @@ export interface CompileContextInput {
   readonly worktreePath?: string;
   readonly maxTotalTokens?: number;
   readonly tokenEstimator?: TokenEstimator;
+  readonly startedAtMs?: number;
+  readonly deadlineAtMs?: number;
+  readonly nowMs?: number;
 }
 
 export interface ContextSlotReport {
@@ -136,7 +139,8 @@ function fitHeadTailWithinTokens(
 function formatContractSlot(
   contract: CompileContextInput['contract'],
   budget: number,
-  estimateTokens: TokenEstimator
+  estimateTokens: TokenEstimator,
+  timing?: { readonly startedAtMs?: number; readonly deadlineAtMs?: number; readonly nowMs?: number }
 ): ContextSlotReport {
   const oracleParts: string[] = [];
   if (contract.oracle.tsc) oracleParts.push('tsc');
@@ -147,14 +151,24 @@ function formatContractSlot(
     oracleParts.push(`eval:${contract.oracle.evalThreshold.metric}>=${contract.oracle.evalThreshold.minValue}`);
   }
 
-  // Contract slot is ALWAYS verbatim and NEVER truncated.
-  const text = [
+  const lines = [
     '### [SLOT 1: CONTRACT (UNTRUNCATED)]',
     `Profile: ${contract.profile} | MaxIterations: ${contract.maxIterations} | Caps: files<=${contract.maxFiles}, lines<=${contract.maxChangedLines}`,
+  ];
+  if (timing?.startedAtMs !== undefined && timing?.deadlineAtMs !== undefined) {
+    const now = timing.nowMs ?? Date.now();
+    const elapsedSec = Math.max(0, Math.round((now - timing.startedAtMs) / 1000));
+    const deadlineSec = Math.max(1, Math.round((timing.deadlineAtMs - timing.startedAtMs) / 1000));
+    lines.push(`Clock: ${elapsedSec}s elapsed / ${deadlineSec}s deadline`);
+  }
+  lines.push(
     `AllowedGlobs: ${contract.allowedGlobs.join(', ')}`,
     `Oracles: ${oracleParts.join(', ') || 'none'}`,
     `Goal: ${contract.goal.replace(/\s+/g, ' ').trim()}`,
-  ].join('\n');
+  );
+
+  // Contract slot is ALWAYS verbatim and NEVER truncated.
+  const text = lines.join('\n');
 
   return {
     tokens: estimateTokens(text),
@@ -501,7 +515,11 @@ export function compileLoopContext(input: CompileContextInput): CompiledLoopCont
   const ledgerBudget = Math.floor(maxTotalTokens * SLOT_RATIOS.failureLedger);
   const deltaBudget = maxTotalTokens - contractBudget - evidenceBudget - ledgerBudget;
 
-  const contractSlot = formatContractSlot(input.contract, contractBudget, estimateTokens);
+  const contractSlot = formatContractSlot(input.contract, contractBudget, estimateTokens, {
+    startedAtMs: input.startedAtMs,
+    deadlineAtMs: input.deadlineAtMs,
+    nowMs: input.nowMs,
+  });
   const evidenceOut = formatEvidenceSlot(input.evidenceBundle, evidenceBudget, estimateTokens);
   const ledgerOut = formatFailureLedgerSlot(input.failureLedger, ledgerBudget, estimateTokens);
   const deltaSlot = formatCurrentDeltaSlot(

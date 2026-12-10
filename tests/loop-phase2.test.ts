@@ -676,10 +676,14 @@ describe('Canonical FSM Loop Runtime — Phase 2', () => {
         currentRawError: '/tmp/wt-88/src/services/loop/target.ts(1,1): error TS2322 took 55ms',
         worktreePath: '/tmp/wt-88',
         maxTotalTokens: 1600,
+        startedAtMs: 1_000_000,
+        deadlineAtMs: 1_600_000,
+        nowMs: 1_042_000,
       });
 
-      // Slot 1 never truncated
+      // Slot 1 never truncated and exposes neutral wall-clock elapsed vs deadline
       expect(compiled.slots.contract.truncated).toBe(false);
+      expect(compiled.slots.contract.text).toContain('Clock: 42s elapsed / 600s deadline');
       expect(compiled.prompt).toContain('CRITICAL_CONTRACT_INVARIANT: preserve exact return type number');
 
       // Slot 2 preserves [E1], Conflicts[], and balanced <<<UNTRUSTED_TIER3_WEB_EVIDENCE>>> delimiters under truncation

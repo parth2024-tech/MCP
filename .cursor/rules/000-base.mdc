@@ -3,16 +3,12 @@ description: Core project identity — always loaded
 alwaysApply: true
 ---
 
-# Project: skiils
-Stack: Next.js 15 (App Router), TypeScript 5.4, PostgreSQL 16 via Drizzle ORM, Tailwind CSS v4, Vercel
-Package manager: npm
-Style: Tailwind only, no inline styles, no CSS modules
-Test runner: Jest / Vitest
+# Project: skiils (ASE MCP Server)
+Stack: TypeScript, Node.js (>=22.13.0), better-sqlite3, @modelcontextprotocol/sdk, Zod, Vitest
+Build & Verify: `npm run build` (keep `dist/` synced) and `just verify`
 
-## Non-negotiable rules
-- TypeScript strict mode, no `any` type ever
-- All async IO must be async/await
-- No console.log in production code
-- Prefer server components unless useState/useEffect is required
-- Ask clarifying questions before writing large implementations
-- Use SEARCH/REPLACE blocks when editing files over 300 lines
+## Core Rules
+- Explicit TypeScript typing only (no `any`).
+- Async I/O with deterministic teardown (`db.close()`, spoke/worktree cleanup) and fail-closed error handling.
+- Degrade cleanly to SQLite-only mode when Redis is unavailable.
+- Avoid `console.log` in MCP stdio server paths (`stderr` / structured Pino logger only).
