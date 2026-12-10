@@ -274,6 +274,26 @@ describe('Canonical FSM Loop Runtime — Phase 1', () => {
       expect(badCap.admitted).toBe(false);
       expect(badCap.reasonCode).toBe('INVALID_BUDGET');
 
+      const defaultBudgets = await evaluateAdmission({
+        goal: 'Verify default reasoning tokenBudget and deadlineMs',
+        oracle: { tsc: true },
+        allowedGlobs: ['src/math.ts'],
+      });
+      expect(defaultBudgets.admitted).toBe(true);
+      expect(defaultBudgets.contract?.tokenBudget).toBe(80_000);
+      expect(defaultBudgets.contract?.deadlineMs).toBe(600_000);
+
+      const maxAligned = await evaluateAdmission({
+        goal: 'Verify max aligned tokenBudget and deadlineMs caps',
+        oracle: { tsc: true },
+        allowedGlobs: ['src/math.ts'],
+        tokenBudget: 500_000,
+        deadlineMs: 3_600_000,
+      });
+      expect(maxAligned.admitted).toBe(true);
+      expect(maxAligned.contract?.tokenBudget).toBe(500_000);
+      expect(maxAligned.contract?.deadlineMs).toBe(3_600_000);
+
       const abortedByGrounding = await evaluateAdmission(
         {
           goal: 'Fix src/services/nonexistent-vault.ts',

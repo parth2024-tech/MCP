@@ -168,20 +168,20 @@ async function evaluateAdmission(input, options = {}) {
             message: `maxChangedLines must be an integer in [1, 2000]; got ${String(maxChangedLines)}.`,
         };
     }
-    const deadlineMs = input.deadlineMs ?? 300_000;
-    if (!Number.isFinite(deadlineMs) || deadlineMs < 1_000 || deadlineMs > 600_000) {
+    const deadlineMs = input.deadlineMs ?? 600_000;
+    if (!Number.isFinite(deadlineMs) || deadlineMs < 1_000 || deadlineMs > 3_600_000) {
         return {
             admitted: false,
             reasonCode: 'INVALID_BUDGET',
-            message: `deadlineMs must be in [1000, 600000]; got ${String(deadlineMs)}.`,
+            message: `deadlineMs must be in [1000, 3600000]; got ${String(deadlineMs)}.`,
         };
     }
-    const tokenBudget = input.tokenBudget ?? 24_000;
-    if (!Number.isInteger(tokenBudget) || tokenBudget < 200 || tokenBudget > 250_000) {
+    const tokenBudget = input.tokenBudget ?? 80_000;
+    if (!Number.isInteger(tokenBudget) || tokenBudget < 200 || tokenBudget > 500_000) {
         return {
             admitted: false,
             reasonCode: 'INVALID_BUDGET',
-            message: `tokenBudget must be in [200, 250000]; got ${String(tokenBudget)}.`,
+            message: `tokenBudget must be in [200, 500000]; got ${String(tokenBudget)}.`,
         };
     }
     const webCallsCap = input.webCallsCap ?? 3;

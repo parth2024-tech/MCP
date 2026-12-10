@@ -20,13 +20,13 @@ Applies to all repository-changing engineering work executed through the ASE MCP
 
 ## Preflight
 
-1. Create a frozen task contract with `gravitas_contract` (`action: "create"`) declaring `objective`, `mode`, `allowed_write_scope`, `forbidden_scope`, `acceptance_criteria`, and `required_validators` (preferring `.gravitas.json` repo validators).
-2. Run `gravitas_decide` with task risk `signals` to record the planning tier (`direct | compact | deep | replan`).
+1. When `PreToolUse` / `Stop` hooks are active (`plugins/gravitas-antigravity`), reads, scope checks, and completion gating run mechanically without extra MCP round-trips.
+2. When hooks are unavailable, create a frozen task contract with `gravitas_contract` (`action: "create"`) declaring `objective`, `mode`, `allowed_write_scope`, `forbidden_scope`, `acceptance_criteria`, and `required_validators` (preferring `.gravitas.json` repo validators), and run `gravitas_decide` for multi-file or high-stakes tasks.
 
 ## Procedure
 
-1. **Ground before mutating (Invariant 1):** Read target files, tests, and callers; `gravitas_evidence` (`action: "record_read"`) hashes the file on the server. If the file changes on disk before editing, `gravitas_guard` rejects the write with `STALE_READ` until re-read.
-2. **Pre-action guard (Invariants 2 & 4):** `gravitas_guard` (and the `PreToolUse` hook) blocks writes to `.git/`, `.env*`, databases, and Gravitas control files (`BASELINE_DENY`), out-of-scope paths, read-only mode mutations, unallowlisted mutating shell commands, and exact retries of failed actions. Broad scopes like `.` trigger `force_ask`.
+1. **Ground before mutating (Invariant 1):** Read target files, tests, and callers. `PreToolUse` auto-grounds `view_file` / `read_file` reads; when hooks are unavailable, call `gravitas_evidence` (`action: "record_read"`). If the file changes on disk before editing, `gravitas_guard` rejects the write with `STALE_READ` until re-read.
+2. **Pre-action guard (Invariants 2 & 4):** `PreToolUse` (or manual `gravitas_guard` when hooks are absent) blocks writes to `.git/`, `.env*`, databases, and Gravitas control files (`BASELINE_DENY`), out-of-scope paths, read-only mode mutations, unallowlisted mutating shell commands, and exact retries of failed actions. Broad scopes like `.` trigger `force_ask`.
 3. **Automatic staleness tracking (Invariant 3):** Each `gravitas_verify` run snapshots a deterministic workspace fingerprint (`git diff` + untracked files). Any subsequent workspace change marks prior validator runs `STALE` automatically—even without `record_mutation`.
 4. **Never exact-retry failures (Invariant 4):** On failure, record `record_failure` with the action fingerprint. Retrying the identical action is blocked until `resolve_failure` is recorded with a changed diagnosis/strategy.
 5. **Verify & Gate (Invariants 3, 5, 6):** Run `gravitas_verify` (`action: "run_validator"`) for every required validator, then `gravitas_verify` (`action: "completion_gate"`). Agent-defined validators are flagged `[agent-defined validators]` in the receipt.
