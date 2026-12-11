@@ -1,10 +1,6 @@
 ---
 name: gravitas
-description: >
-  Enforces GRAVITAS reliability contracts, scoped reconnaissance, adaptive planning,
-  and hash-linked evidence verification via ASE MCP tools and CLI hooks. Use when
-  implementing, debugging, refactoring, or migrating code that requires verified
-  completion. Excludes read-only Q&A without repository mutations.
+description: Enforces GRAVITAS contracts, scoped reads, adaptive planning, and verified completion. Use when implementing, debugging, refactoring, or migrating code.
 ---
 
 # GRAVITAS -- Engineering Reliability Runtime
