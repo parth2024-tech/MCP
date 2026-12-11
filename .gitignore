@@ -34,3 +34,4 @@ tmp-agent-skills/
 .env
 .env.local
 
+.ase/HANDOFF.md
