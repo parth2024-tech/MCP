@@ -43,6 +43,10 @@ no-hardcoded-paths:
     @echo "==> Checking for hardcoded home paths..."
     ! git grep -nI '/home/''thor' -- . ':!docs/adr'
 
+# Sync curated config/active-skills.txt symlinks into global IDE skill mounts
+sync-active-skills:
+    bash scripts/sync-active-skills.sh
+
 # Local-only drift check between repo skills/ and ~/.gemini/config/skills/ (never run in CI)
 doctor:
     @echo "==> Checking local installed skills against config/active-skills.txt..."
