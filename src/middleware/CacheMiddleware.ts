@@ -78,7 +78,20 @@ export class CacheMiddleware implements Middleware {
     }
 
     // Spoke tools (`spoke__tool`) talk to external/stateful runtimes; never serve stale session cache.
-    const bypassSessionCache = NON_CACHEABLE_TOOLS.has(context.name) || context.name.includes('__');
+    const toolName = typeof context.name === 'string' ? context.name : '';
+    const innerToolName =
+      toolName === 'invoke_tool' && context.args && typeof context.args === 'object'
+        ? (typeof context.args.tool_name === 'string'
+            ? context.args.tool_name
+            : typeof context.args.name === 'string'
+              ? context.args.name
+              : '')
+        : '';
+    const effectiveToolName = innerToolName || toolName;
+    const bypassSessionCache =
+      !effectiveToolName ||
+      NON_CACHEABLE_TOOLS.has(effectiveToolName) ||
+      effectiveToolName.includes('__');
 
     // ── Layer 2: In-session response cache ────────────────────────────────────
     const cache = context.container.resolve<SessionToolCache>('SessionToolCache');

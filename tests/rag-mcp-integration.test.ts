@@ -233,5 +233,20 @@ describe('Live MCP Server Integration Smoke Test (dist/ase-mcp-server.js)', () =
     expect((abstainPayload.gateDecision as { decision: string }).decision).toBe('ABSTAIN');
     expect((abstainPayload.abstentionResponse as { abstained: boolean }).abstained).toBe(true);
     expect(abstainPayload.evidence).toEqual([]);
+
+    // 6. Facade invoke_tool -> rag_query end-to-end
+    const facadeRes = await client.callTool({
+      name: 'invoke_tool',
+      arguments: {
+        tool_name: 'rag_query',
+        tool_input: {
+          query: 'How does AuthMiddleware work?',
+          allow_web_fallback: false,
+          agent_token: agentToken,
+        },
+      },
+    });
+    const facadePayload = parseFirstJsonContent(facadeRes);
+    expect((facadePayload.gateDecision as { decision: string }).decision).toBe('HIT');
   }, 30_000);
 });
